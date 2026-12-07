@@ -1,6 +1,6 @@
-# RE9 Co-op (Online) — v0.12.9
+# RE9 Co-op (Online) — v0.16.0
 
-Online co-op mod for **Resident Evil Requiem** (Steam) using Steam lobbies and Steam's peer-to-peer relay (`ISteamNetworkingMessages`). No port forwarding or VPN required.
+Online co-op mod (up to **4 players**) for **Resident Evil Requiem** (Steam) using Steam lobbies and Steam's peer-to-peer relay (`ISteamNetworkingMessages`). No port forwarding or VPN required.
 
 > **Community & Support (EN / RU):** Join the [**RE9 Co-op (Online) Discord**](https://discord.gg/pg3xxpKk9q) to find co-op partners, get setup help, and follow updates.
 > **Nexus Mods:** https://www.nexusmods.com/residentevilrequiem/mods/3351
@@ -13,14 +13,14 @@ Inspired by *RE2 Co-op: HUNK* (Nexus Mods #2938); written completely from scratc
 
 - **Resident Evil Requiem** (Steam version, PC)
 - **Steam** running with Steam Overlay enabled (for Steam invites)
-- Both players must use the **exact same mod version** (`v0.12.9`)
+- Both players must use the **exact same mod version** (`v0.16.0`)
 - Everything else needed (`dinput8.dll` REFramework nightly `01432`, Lua mod script, and `re9coop_net.dll`) is included in the release ZIP.
 
 ---
 
-## Installation (Both Players)
+## Installation (All Players)
 
-1. Download **`RE9_Coop_Online_v0.12.9.zip`** from the [GitHub Releases page](https://github.com/haisuts/re9-coop-online/releases/latest).
+1. Download **`RE9_Coop_Online_v0.16.0.zip`** from the [GitHub Releases page](https://github.com/haisuts/re9-coop-online/releases/latest).
 2. Open your **Resident Evil Requiem** installation folder (the folder containing `re9.exe`, typically `...\steamapps\common\RESIDENT EVIL requiem BIOHAZARD requiem`).
 3. Extract the ZIP directly into that folder and allow folders/files to merge:
    - `dinput8.dll` — REFramework nightly build `01432` (commit `d052e8f`), unmodified. Replaces an older `dinput8.dll` if you already have REFramework installed.
@@ -33,24 +33,26 @@ Inspired by *RE2 Co-op: HUNK* (Nexus Mods #2938); written completely from scratc
 
 ## How to Play Together
 
-In-game, press **`Insert`** to open the REFramework menu, then open **`Script Generated UI` → `RE9 Co-op (online)`**.
+Select **`Co-op`** directly from RE9's **Main Menu** (added as a separate entry right above `Exit`, keeping `Store` intact) to open the native in-game **Co-op Lobby**, where you and your partner stand side by side in the 3D scene and can choose your **Character** (`Story Default` / `Grace` / `Leon`), **Control Mode** (`Story Default` / `Third Person` / `First Person`), and **Scene** before starting.
+
+*(For advanced settings or diagnostics, press **`Insert`** → **`Script Generated UI`** → **`RE9 Co-op (online)`**.)*
 
 ### Host (Your World & Story Are Shared)
-1. Load your save (or start a **New Game**).
-2. *(Optional)* If your friend is not on your Steam friends list, enable **`Anyone with the ID can join`**.
-3. Click **`Host a co-op session`**.
-4. Invite your friend in one of two ways:
-   - Click **`Invite friends (Steam overlay)`** and invite them via Steam, **or**
-   - Click **`Copy lobby ID`** and send the Lobby ID to your friend.
+1. Click **`Co-op`** on the Main Menu and select **`Start a Session`** (or load your save / start a **New Game** first and host from the `Insert` menu).
+2. *(Optional)* Toggle **`Lobby Privacy`** to **`Public ID`** if your friend is not on your Steam friends list.
+3. Invite your friend in one of two ways:
+   - Select **`Invite Steam Friends`** and invite them via Steam, **or**
+   - Select **`Copy Lobby ID`** and send the Lobby ID to your friend.
+4. Once your friend is in the lobby, select **`Continue Last Save`**, **`Load Save...`**, or **`New Game`** right inside the native Co-op Lobby.
 
 ### Guest (Joining the Host's World)
-1. Stay on the **Main Menu** — do **not** load your own single-player save first. The mod automatically loads the host's world snapshot into your game without touching your personal save slots.
+1. Stay on the **Main Menu** (or open **`Co-op`** on the Main Menu) — do **not** load your own single-player save first. The mod automatically loads the host's world snapshot into your game without touching your personal save slots. *(If you accidentally joined while on a loaded save, click **`Return to Main Menu & Join Host Fresh`** inside the `RE9 Co-op (online)` menu and the mod will return you to the title screen and join automatically.)*
 2. Join using any method:
    - Accept the Steam invite (`Shift+Tab`) — the mod joins automatically, **or**
-   - In the mod menu, click **`Refresh friends`** → **`Join <host name>`**, **or**
-   - Paste the host's Lobby ID into **`Lobby ID`** and click **`Join by ID`**.
-3. Your game receives the host's compressed world snapshot over Steam P2P and spawns you next to the host.
-4. If you spawn far apart, use **`Teleport to partner`** in the mod menu.
+   - In the native Co-op Lobby, select your friend's name under **`Friends`**, **or**
+   - Copy the host's Lobby ID and select **`Join by Clipboard ID`**.
+3. Once the host launches a save or New Game, your game receives the host's compressed world snapshot over Steam P2P and spawns you next to the host.
+4. If you spawn far apart, use **`Teleport to partner`** in the `Insert` menu.
 
 ### Continuing a Co-op Run on Another Day
 1. **Host:** Launch the game, click **Continue** to load your save, and click **`Host a co-op session`**.
@@ -61,7 +63,10 @@ In-game, press **`Insert`** to open the REFramework menu, then open **`Script Ge
 
 ## Features
 
-- **Full-body partner puppet**: Costumes/hair, 68-joint animated poses, equipped weapon, muzzle flash, flashlight, footsteps, breathing, gun sounds, name tag with ping and HP%.
+- **Main Menu Co-op Lobby & 3D Diorama**: Open **`Co-op`** directly from RE9's Main Menu with Grace & Leon standing side by side, synced **Character** and **Control mode** selectors, Steam friend list / invites / Lobby ID, and direct `Continue Last Save` / `Load Save...` / `New Game` launch controls.
+- **Character selection (P1 & P2 independently)**: Play as **Leon** or **Grace** in any chapter (`Story default` / `Leon` / `Grace` in the Title Co-op Lobby or `RE9 Co-op (online)` menu) so you can run Leon + Grace together (`Story default` must be restored to save to story slots).
+- **Control mode selection (`Story default` / `Third Person` / `First Person`)**: Choose your preferred camera perspective independently per player.
+- **Top-Right Partner HUD & full-body puppet**: Top-right partner HP/status card, costumes/hair, 68/84-joint animated poses (`30 Hz` default), properly hand-aligned equipped weapon, muzzle flash, flashlight, footsteps, breathing, gun sounds, name tag with ping and HP%.
 - **Shared enemies & bosses**: Each enemy is simulated by the nearest player (with 3 m hysteresis); the partner sees a pose-synced puppet whose hits register on the owner. Bosses (`cp_B700`, `C100`, `C510`, `C900`, `D100`, `D110`, `B052`, `C610`) stay with one runner unless they go down/leave. Killed enemies (including already-despawned enemies when reconnecting) sync across both games.
 - **Shared world & progress**:
   - Doors (`GmDoorV3`), drawers, levers, switches, breakables, and puzzle locks/counters (including coin lockers / parlor cabinets `Gm02_032`, sun/moon/star emblems, safes, and pencil rubbing).
@@ -69,9 +74,9 @@ In-game, press **`Insert`** to open the REFramework menu, then open **`Script Ge
   - Crafting recipes unlocked by one player unlock for both.
   - Shared item box (`ItemBox` / `ShareItemBox`) with live add/remove sync and merge on join.
   - Weapons, key items, maps, and upgrades are per-player; ammo, healing, materials, and enemy drops are shared (or per-player via the menu toggle).
-  - **"Give your partner"** menu action drops healing/ammo/materials/subweapons from your hands in both games.
+  - **`"Give to partner"` (In-Game Inventory Menu)**: Select any healing item, ammo, crafting material, or subweapon in your in-game Inventory and choose **`Give to partner`** directly from the item context menu to drop it for both players.
 - **Co-op survival & reconnect**:
-  - **Downed state**: Fatal hits put you into a downed state while your partner is alive nearby; crouching beside a downed partner for 2.5 s revives them (or auto-revive at partner after 30 s).
+  - **Native Revive Prompt (`"Give a hand"`)**: Fatal hits put you into a downed state while your partner is alive nearby; walking up to a downed partner displays the native in-world **`Give a hand`** prompt — hold **Interact (`F` / `E` / gamepad)** for 2.5 s to revive them (or auto-revive at partner after 30 s).
   - **Grab rescue**: Shooting or meleeing an enemy grabbing your partner frees them immediately.
   - **Auto-reconnect & out-of-bounds rescue**: Automatically rejoins after drops/crashes and pulls players back if they fall below the map.
 - **Sync Check diagnostic**: Automatic and manual (`Check sync with partner`) comparison of story flows, gimmicks, items, enemies, and player puppets, written to `reframework/data/re9coop_sync_report.txt`.
@@ -80,10 +85,11 @@ In-game, press **`Insert`** to open the REFramework menu, then open **`Script Ge
 
 ## Troubleshooting
 
-- **`not a RE9 co-op lobby` / `host runs another mod version`**: Both players must be on the exact same mod version (`v0.12.9`).
+- **`not a RE9 co-op lobby` / `host runs another mod version`**: Both players must be on the exact same mod version (`v0.16.0`).
 - **Friend doesn't see the session**: Enable **`Anyone with the ID can join`** on the host and connect via **`Copy lobby ID`** → **`Join by ID`**.
 - **Steam invites don't open / fail**: Make sure the Steam Overlay is enabled in Steam settings for Resident Evil Requiem.
 - **Port forwarding**: Not required; traffic goes over Steam's `ISteamNetworkingMessages` relay / direct P2P.
+- **Doors stuck closed in an existing save (`Chap3_10` / double doors)**: Open **`Insert`** → **`RE9 Co-op (online)`** and click **`Free stuck doors`**, then save at the next checkpoint/typewriter.
 - **Script crash when clicking "Reset scripts"**: Do not use REFramework's *Reset scripts* button while co-op is active; restart the game instead.
 - **Logs & diagnostics**: Check `re2_framework_log.txt` in the game folder and `reframework/data/re9coop_sync_report.txt` from both players when debugging issues.
 
@@ -109,6 +115,10 @@ Delete the following files from your Resident Evil Requiem folder:
 
 ## Changelog Highlights
 
+- **v0.16.0 (`PROTO 20`)**: Expanded online co-op & Main Menu 3D Lobby to **up to 4 players** (`MAX_PLAYERS = 4`, multi-peer enemy ownership arbitration, per-peer initial sync, and multi-partner `"Give a hand"` revive); fixed `TitleDioramaControllerV2` DepthOfField/MotionBlur lobby blurring and `UI1010` button lock after clicks; fixed Grace lobby T-pose (`IDLE_PRESETS.cp_A100`); fixed `Chap3_10` Leon Chainsaw (`Gm99_086`) vanishing on grenade/pickup; fixed Marie (`cp_C100`) & Stalker (`cp_B800`) puppet animations and pop-ins; fixed door angle streaming, `GmDoubleDoorV3` sync, **`Free stuck doors`** for double/event doors (`Gm08_022`/`Gm08_023`), and NPC auto-opening of unlocked doors (`ext.npc_doors_late`); fixed `Chap3_01` Grace->Leon inventory wipe & `InvalidOperationException` guards.
+- **v0.15.0 (`PROTO 19`)**: Native **`Co-op`** entry directly inside RE9's Main Menu (`UI1010` + dedicated 3D studio stage, preserving `Store`), **`Give to partner`** inside the in-game Inventory context menu (`UI2200`), and native 3D world **`Give a hand`** revive prompt (`UI2010` + hold Interact).
+- **v0.14.0 (`PROTO 18`)**: Added **Main Menu Co-op Lobby & 3D Diorama** (with synced **Character** & **Control mode** selectors, Steam invites, and `MSG.LOBBY`), **`Control mode`** (`Story default` / `Third Person` / `First Person`), and the **Top-Right In-Game Partner HUD** (`30 Hz` smoothing).
+- **v0.13.0 (`PROTO 17`)**: Added **Character selection** (`Story default` / `Leon` / `Grace`) so Host and Guest can each pick Leon or Grace in any chapter while keeping inventory, weapons, and flashlight synced (with story-slot save protection while using a non-story character); fixed **`fresh_join` joining on a loaded save** (`has_own_save()` ignores `System` settings slots, waits for `TitleFlowController` menu-ready phase `7`, adds 1-click **`Return to Main Menu & Join Host Fresh`**, warns and pauses world/teleport actions if already on a loaded save, and fixes guest cold-boot `auto_rejoin`); fixed weapon hand alignment (`read_weapon()` picks drawn hand weapons and syncs `ParentJoint`, `LocalPosition`, and `LocalRotation`).
 - **v0.12.9**: Fixed shared pickups reappearing after reconnect (`ext.send_pickups` now includes already-taken shared items in `world.items` + `world.pending_taken` queue), fixed dead/despawned zombies staying alive or lying frozen on reconnect (`MSG.ENEMIES_DEAD` + `foes.kill_step`), improved shared item box change detection (`app.Inventory` hooks + `_GuiItemBoxHandle` + 10 s window), and fixed parlor coin counter `Gm02_032` (`_LeftUsageCount`) live sync in `gim.catch_up`.
 - **v0.12.8 (`net 0.3.3`)**: Added MSZIP world-snapshot compression (`~765 KB -> ~131 KB`), Steam relay status & direct/relay P2P diagnostics, pinned host lobby key, and auto-reset of broken P2P sessions.
 

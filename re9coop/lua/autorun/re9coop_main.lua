@@ -16,8 +16,8 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.12.9"
-local PROTO = 16
+local VERSION = "0.16.0"
+local PROTO = 20
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
 
@@ -27,8 +27,8 @@ local net = re9coop_net
 -- config
 -------------------------------------------------------------------------------------------------
 local cfg = {
-    send_hz = 20,             -- pose packets per second
-    interp_delay = 0.12,      -- seconds of buffering for smooth playback
+    send_hz = 30,             -- pose packets per second
+    interp_delay = 0.08,      -- seconds of buffering for smooth playback
     nametags = true,
     loopback_side = 1.0,      -- self test: where your echo stands, relative to you (m)
     loopback_ahead = 2.5,
@@ -61,6 +61,10 @@ local cfg = {
     last_lobby = "",
     last_was_host = false,
     last_t = 0,
+    char_pref = "auto",       -- character selection: "auto" (chapter story), "cp_A000" (Leon), "cp_A100" (Grace)
+    perspective = "auto",     -- control mode: "auto" (game default), "fps" (first person), "tps" (third person)
+    partner_hud = true,       -- top-right partner card (character, HP, status)
+    title_coop_menu = true,   -- "Co-op" entry and 3D lobby on the title screen
 }
 
 local function load_cfg()
@@ -256,31 +260,54 @@ local function appearance_key(a)
     return table.concat(t, "|")
 end
 
--- The weapon in hand: the player's child object named after the equipped WeaponID ("arm0400"),
--- hung on the R_Wep joint. Returns mesh, material ("" when empty-handed).
+-- The weapon in hand: the player's child object matching the equipped WeaponID (or the drawn arm*
+-- child in hand), with its parent joint and local transform so every weapon aligns in the puppet's hands.
 local function read_weapon(pc, go)
     local ok, id = pcall(function() return pc:call("get_Common"):call("get_EquipWeaponID"):call("ToString") end)
-    if not ok or id == nil or not id:match("^arm") then return "", "", nil end
+    local want = (ok and id and id:match("^arm")) and id or nil
+    local fallback
     local c = go:call("get_Transform"):call("get_Child")
     while c do
         local cgo = c:call("get_GameObject")
-        if cgo and cgo:call("get_Name") == id then
-            local mesh = cgo:call("getComponent(System.Type)", TYPE_MESH)
-            local mh = mesh and mesh:call("getMesh")
-            local mt = mesh and mesh:call("get_Material")
-            return mh and mh:call("get_ResourcePath") or "", mt and mt:call("get_ResourcePath") or "", cgo
+        local n = cgo and cgo:call("get_Name") or ""
+        if n:match("^arm") then
+            local okd, drawn = pcall(cgo.call, cgo, "get_DrawSelf")
+            if okd and drawn then
+                local pj = c:call("get_ParentJoint") or "R_Wep"
+                if want and n == want then
+                    fallback = c
+                    break
+                end
+                if pj == "R_Wep" or pj == "L_Wep" or pj == "R_Hand" or pj == "L_Hand" then
+                    fallback = fallback or c
+                end
+            end
         end
         c = c:call("get_Next")
     end
-    return "", "", nil
+    if fallback == nil then return "", "", nil, "R_Wep", 0, 0, 0, 1, 0, 0, 0 end
+    local ok_cgo, cgo = pcall(fallback.call, fallback, "get_GameObject")
+    if not ok_cgo or cgo == nil then return "", "", nil, "R_Wep", 0, 0, 0, 1, 0, 0, 0 end
+    local mesh = cgo:call("getComponent(System.Type)", TYPE_MESH)
+    local mh = mesh and mesh:call("getMesh")
+    local mt = mesh and mesh:call("get_Material")
+    local pj = fallback:call("get_ParentJoint") or "R_Wep"
+    local ok_lp, lp = pcall(fallback.call, fallback, "get_LocalPosition")
+    local ok_lr, lr = pcall(fallback.call, fallback, "get_LocalRotation")
+    lp = ok_lp and lp or nil
+    lr = ok_lr and lr or nil
+    return mh and mh:call("get_ResourcePath") or "", mt and mt:call("get_ResourcePath") or "", cgo,
+        pj ~= "" and pj or "R_Wep",
+        lp and lp.x or 0, lp and lp.y or 0, lp and lp.z or 0,
+        lr and lr.w or 1, lr and lr.x or 0, lr and lr.y or 0, lr and lr.z or 0
 end
 
 -- Called every frame: notices a new player object (load screens, chapter changes, character swaps).
 local function refresh_player()
     local cm = sdk.get_managed_singleton("app.CharacterManager")
-    local pc = cm and cm:call("get_PlayerContextFast")
-    local go = pc and pc:call("get_GameObject")
-    if go == nil then
+    local ok_pc, pc = pcall(function() return cm and cm:call("get_PlayerContextFast") end)
+    local ok_go, go = pcall(function() return ok_pc and pc and pc:call("get_GameObject") or nil end)
+    if not ok_go or go == nil then
         if me.go ~= nil then forget_player() end
         return false
     end
@@ -290,8 +317,8 @@ local function refresh_player()
     -- then ignored for a minute, or kept the old joints)
     if me.leaving then
         if a == me.leaving.addr and now() < me.leaving.till then
-            local js = go:call("get_Transform"):call("get_Joints")
-            local first = js and js:call("get_Length") > 0 and js:call("GetValue(System.Int32)", 0)
+            local ok_js, js = pcall(function() return go:call("get_Transform"):call("get_Joints") end)
+            local first = ok_js and js and js:call("get_Length") > 0 and js:call("GetValue(System.Int32)", 0)
             if first == nil or first:get_address() == me.leaving.joint then return false end
             a = -1 -- a new player in the old one's place
         end
@@ -300,16 +327,17 @@ local function refresh_player()
     -- the joints we read are the player's own (checked every second; they are rebuilt with the body)
     if a == me.go_addr and me.joints and now() >= (me.joints_check or 0) then
         me.joints_check = now() + 1
-        local js = go:call("get_Transform"):call("get_Joints")
-        local n = js and js:call("get_Length") or 0
+        local ok_js, js = pcall(function() return go:call("get_Transform"):call("get_Joints") end)
+        if not ok_js or js == nil then forget_player() return false end
+        local n = js:call("get_Length") or 0
         local first = n > 0 and js:call("GetValue(System.Int32)", 0) or nil
         if n ~= #me.joints or (first and me.joints[1] and first:get_address() ~= me.joints[1]:get_address()) then a = -1 end
     end
     if a ~= me.go_addr then
         forget_player()
         me.pc, me.go, me.go_addr = pc, go, addr(go)
-        local js = go:call("get_Transform"):call("get_Joints")
-        if js == nil then forget_player() return false end
+        local ok_js, js = pcall(function() return go:call("get_Transform"):call("get_Joints") end)
+        if not ok_js or js == nil then forget_player() return false end
         me.joints = js:get_elements()
         me.names = {}
         for i, j in ipairs(me.joints) do
@@ -319,18 +347,21 @@ local function refresh_player()
         end
         local folder = go:call("get_Folder")
         local path = folder and folder:call("get_Path") or ""
-        me.chapter = path:match("^MainGame/([^/]+)") or path
+        local fchap = path:match("^MainGame/([^/]+)") or path
+        me.chapter = me.charsel_chapter and me.charsel_chapter(fchap) or fchap
         local ok, kind = pcall(function() return pc:call("get_KindID"):call("ToString") end)
         me.kind = ok and kind or "?"
+        if me.charsel_on_player then me.charsel_on_player(me) end
         me.appear_key = ""
         me.next_appear_check = 0
         me.weapon_blob, me.next_weapon_check = nil, 0
         me.player_sc = go:call("getComponent(System.Type)", TYPE_SOUND)
         me.sc_addr = me.player_sc and me.player_sc:get_address() or 0
-        local c = go:call("get_Transform"):call("get_Child")
+        local ok_c, c = pcall(function() return go:call("get_Transform"):call("get_Child") end)
+        c = ok_c and c or nil
         while c do
-            local cgo = c:call("get_GameObject")
-            if cgo and cgo:call("get_Name") == "PlayerFlashLightController" then
+            local ok_cg, cgo = pcall(c.call, c, "get_GameObject")
+            if ok_cg and cgo and cgo:call("get_Name") == "PlayerFlashLightController" then
                 me.flashlight = cgo:call("getComponent(System.Type)", TYPE_FLASHLIGHT)
             end
             c = c:call("get_Next")
@@ -353,7 +384,7 @@ local MSG_GIMMICK, MSG_GIMMICK_FLAGS = 19, 20
 local MSG_STORY = 21
 local MSG = { BOX = 22, SAVE = 23, GIMMICK_TRIGGER = 24, REVIVE = 25, RESCUE = 26, RECIPES = 27,
     CUTSCENE = 28, LOADED = 29, STORY_FWD = 30, DROP = 31, DROP_TAKEN = 32, PLAY_REQ = 33, PLAY = 34, KIT = 35, WORLD = 36, CHECK_REQ = 37, CHECK = 38,
-    BODY_SOUND = 39, DOOR_ANGLE = 41, GIM_JOINT = 42, SCENE = 43, CUT_PLAY = 44, ENEMIES_DEAD = 45 }
+    BODY_SOUND = 39, DOOR_ANGLE = 41, GIM_JOINT = 42, SCENE = 43, CUT_PLAY = 44, ENEMIES_DEAD = 45, LOBBY = 46 }
 local FLAG_CUTSCENE = 64
 local FLAG_DOWN, FLAG_GRABBED = 128, 256
 -- 512 (written as a number where used: the main chunk is at its 200 locals): off the ground, falling or
@@ -427,11 +458,14 @@ end
 
 local seq = 0
 local function msg_pose(t)
-    local tr = me.go:call("get_Transform")
+    local ok_tr, tr = pcall(me.go.call, me.go, "get_Transform")
+    if not ok_tr or tr == nil then return nil end
     local pos = tr:call("get_Position")
     local rot = tr:call("get_Rotation")
-    local rp = me.j_root and me.j_root:call("get_LocalPosition") or Vector3f.new(0, 0, 0)
-    local hp = me.j_hip and me.j_hip:call("get_LocalPosition") or Vector3f.new(0, 0, 0)
+    local ok_rp, rp = pcall(function() return me.j_root and me.j_root:call("get_LocalPosition") or nil end)
+    local ok_hp, hp = pcall(function() return me.j_hip and me.j_hip:call("get_LocalPosition") or nil end)
+    rp = (ok_rp and rp) or Vector3f.new(0, 0, 0)
+    hp = (ok_hp and hp) or Vector3f.new(0, 0, 0)
     local v = {}
     pack_quat(rot, v)
     local head = string.pack("<BHds1fff hhhh ffffff HB", MSG_POSE, seq, t, me.chapter, pos.x, pos.y, pos.z,
@@ -650,22 +684,40 @@ function Puppet:set_visible(v)
     end
 end
 
--- A bare mesh on the R_Wep joint: just the look of the gun, none of its game logic.
-function Puppet:set_weapon(mesh_path, mat_path)
-    if self.state ~= "ready" or (self.weapon_mesh == mesh_path and self.weapon_mat == mat_path) then return end
-    self.weapon_mesh, self.weapon_mat = mesh_path, mat_path
+-- A bare mesh on the weapon's hand joint with its exact local position and rotation.
+function Puppet:set_weapon(w, mat_legacy)
+    local mesh_path, mat_path, pj, px, py, pz, rw, rx, ry, rz
+    if type(w) == "table" then
+        mesh_path, mat_path = w.mesh or "", w.mat or ""
+        pj = w.pj or "R_Wep"
+        px, py, pz = w.px or 0, w.py or 0, w.pz or 0
+        rw, rx, ry, rz = w.rw or 1, w.rx or 0, w.ry or 0, w.rz or 0
+    else
+        mesh_path, mat_path = w or "", mat_legacy or ""
+        pj, px, py, pz, rw, rx, ry, rz = "R_Wep", 0, 0, 0, 1, 0, 0, 0
+    end
+    local want_pj = (pj ~= "" and self.jmap and self.jmap[pj]) and pj or "R_Wep"
+    local wkey = string.format("%s|%s|%s|%.3f,%.3f,%.3f|%.3f,%.3f,%.3f,%.3f",
+        mesh_path, mat_path, want_pj, px, py, pz, rw, rx, ry, rz)
+    if self.state ~= "ready" or self.weapon_key == wkey then return end
+    local same_res = self.weapon_mesh == mesh_path and self.weapon_mat == mat_path
+    self.weapon_mesh, self.weapon_mat, self.weapon_key = mesh_path, mat_path, wkey
     if self.weapon == nil then
         local go = M_GO_CREATE:call(nil, "re9coop_" .. self.name .. "_weapon")
         if go == nil then return end
         self.weapon = go:add_ref()
         self.weapon_meshc = go:call("createComponent(System.Type)", TYPE_MESH)
-        local t = go:call("get_Transform")
-        t:call("setParent(via.Transform, System.Boolean)", self.root:call("get_Transform"), false)
-        t:call("set_ParentJoint", "R_Wep")
-        t:call("set_LocalPosition", Vector3f.new(0, 0, 0))
-        t:call("set_LocalRotation", Quaternion.new(1, 0, 0, 0))
+        go:call("get_Transform"):call("setParent(via.Transform, System.Boolean)", self.root:call("get_Transform"), false)
+        self.weapon_pj = nil
     end
-    if mesh_path ~= "" then
+    local t = self.weapon:call("get_Transform")
+    if self.weapon_pj ~= want_pj then
+        self.weapon_pj = want_pj
+        t:call("set_ParentJoint", want_pj)
+    end
+    t:call("set_LocalPosition", Vector3f.new(px, py, pz))
+    t:call("set_LocalRotation", Quaternion.new(rw, rx, ry, rz))
+    if not same_res and mesh_path ~= "" then
         local mh = resource_holder("via.render.MeshResource", "via.render.MeshResourceHolder", mesh_path)
         local mm = mat_path ~= "" and resource_holder("via.render.MeshMaterialResource", "via.render.MeshMaterialResourceHolder", mat_path)
         if mh then self.weapon_meshc:call("setMesh", mh) end
@@ -908,11 +960,19 @@ local function send_ctrl(data, to)
     local n = net.send(data, true, CH_CTRL, to)
     stats.tx, stats.tx_bytes = stats.tx + n, stats.tx_bytes + #data * n
 end
+ext.Puppet = Puppet
+ext.peers = peers
+ext.send_ctrl = send_ctrl
+ext.save_cfg = save_cfg
+ext.now = now
+ext.say = say
+ext.MAX_PLAYERS = 4
 
 local function announce(to)
     send_ctrl(msg_hello(), to)
     if me.appear then send_ctrl(me.appear_blob, to) end
     if me.weapon_blob then send_ctrl(me.weapon_blob, to) end
+    if ext.lobby_announce then ext.lobby_announce(to) end
 end
 
 local function on_ctrl(from, data)
@@ -934,8 +994,8 @@ local function on_ctrl(from, data)
             if p.puppet then p.puppet:destroy() p.puppet = nil end
         end
     elseif kind == MSG_WEAPON then
-        local _, mesh, mat = string.unpack("<Bs2s2", data)
-        p.weapon = { mesh = mesh, mat = mat }
+        local _, mesh, mat, pj, px, py, pz, rw, rx, ry, rz = string.unpack("<Bs2s2s1fffffff", data)
+        p.weapon = { mesh = mesh, mat = mat, pj = pj, px = px, py = py, pz = pz, rw = rw, rx = rx, ry = ry, rz = rz }
     elseif kind == MSG_SHOT then
         if cfg.shot_fx and p.puppet then p.puppet:flash(now()) end
     elseif kind == MSG_SOUND then
@@ -984,6 +1044,8 @@ local function on_ctrl(from, data)
         local _, chapter, scene, pos = string.unpack("<Bs1s1", data)
         p.scene, p.scene_chapter, p.scene_t = scene, chapter, now()
         p.light_bits = #data >= pos and string.unpack("<B", data, pos) or nil
+    elseif kind == MSG.LOBBY and ext.lobby_ctrl then
+        ext.lobby_ctrl(from, kind, data)
     end
 end
 
@@ -1031,7 +1093,7 @@ local function update_peer(p, t_now)
     local pup = p.puppet
     pup:build_step()
     if pup.state ~= "ready" then return end
-    if p.weapon then pup:set_weapon(p.weapon.mesh, p.weapon.mat) end
+    if p.weapon then pup:set_weapon(p.weapon) end
     pup:update_fx(t_now)
     local snaps = p.snaps
     local stale = t_now - p.last > 5
@@ -1063,6 +1125,13 @@ end
 -------------------------------------------------------------------------------------------------
 local session = { last_members = "", next_ping = 0, next_send = 0, next_join_poll = 0, status = nil,
     was_in = false, left = false, rj = nil }
+ext.session = session
+ext.leave_session = function()
+    send_ctrl(string.pack("<B", MSG_BYE))
+    session.left, session.rj, cfg.last_host = true, nil, ""
+    save_cfg()
+    if net then net.leave() end
+end
 
 -------------------------------------------------------------------------------------------------
 -- shared enemies: each enemy is run by the player it is closest to
@@ -1096,37 +1165,40 @@ local OWNER_HYSTERESIS = 3.0 -- metres the other player must be closer by before
 local foes = {
     active = false,        -- sharing enemies with someone right now
     arbiter = false,       -- we decide who owns what (lobby owner)
-    peer_id = nil,         -- the other player
+    peer_id = nil,         -- primary / test peer id
+    chapter_peers = {},    -- pid -> peer for all connected peers in me.chapter
+    chapter_key = "",      -- sorted peer ids in chapter_peers
     index = {}, index_t = 0, index_chapter = "",  -- id -> { ctx, kind, ctl, orphan_since }
     owner = {},            -- id -> true: ours, false: theirs, nil: not assigned (ours if spawned here)
+    assigned = {},         -- arbiter only: id -> "HOST" or peer_id
     -- sending (enemies we own)
     next_send = 0, seq = 0, skel_sent = {}, joints = {},
     next_presence = 0,
     -- receiving (enemies they own)
-    states = {},           -- id -> { snaps, last, kind, flags, hp, chapter, next_spawn, tries }
+    states = {},           -- id -> { snaps, last, kind, flags, hp, chapter, next_spawn, tries, owner_id }
     puppets = {},          -- id -> { e, ctl, go, upd, kind, jmap, j_hip, hp_addr, ctl_addr }
     hp_owner = {},         -- HitPoint address -> enemy id (puppets only)
     ctl_owner = {},        -- spawn control address -> enemy id (puppets only)
     names = {},            -- kind -> joint names sent by the other player
     asked = {},            -- kind -> when we last asked for them
-    dmg_out = {},          -- damage caught on puppets, waiting to be sent to the owner
+    dmg_out = {},          -- damage caught on puppets, waiting to be sent to the owner ({ to, blob })
     bypass = false,        -- true while we apply damage ourselves
     self_call = false,     -- true while we call a spawn control ourselves
     -- arbiter
     next_arbitrate = 0, next_full_owners = 0,
-    presence = {},         -- id -> { pos, dead, t } enemies the other player has spawned
+    presence = {},         -- pid -> { [id] = { pos, dead, t } } enemies each peer has spawned
     dead = {},             -- id -> true: dead in this chapter here
     peer_dead = {},        -- id -> true: partner reported dead in this chapter
     peer_killed = {},      -- id -> true: peer_dead enemy already killed here
     peer_kill_t = {},      -- id -> next retry time
     peer_kill_tries = {},  -- id -> retry count
-    dead_sent_for = nil,   -- peer id we sent our dead list to in this chapter
+    dead_sent_peers = {},  -- pid -> true: peers we sent our dead list to in this chapter
     next_dead_scan = 0,
     -- kind -> true: run by one player for the whole fight (see owner_decision). Picked from the chapter
-    -- sweep (one of its kind in a chapter) and their own types: B700 (battle area), C100 (phase
-    -- driver), C510 (car throws, parries), C900 (slams, with C901 adds), D100 (rocket launcher,
-    -- sandstorm, phases), D110 (weak points, battle cycles), B052 (blood-fog core), C610 (phase attacks)
-    bosses = { cp_B700 = true, cp_C100 = true, cp_C510 = true, cp_C900 = true, cp_D100 = true, cp_D110 = true,
+    -- sweep (one of its kind in a chapter) and their own types: B700 (battle area), C100 (Marie / phase
+    -- driver), B800 (stalker), C510 (car throws, parries), C900 (slams, with C901 adds), D100 (rocket
+    -- launcher, sandstorm, phases), D110 (weak points, battle cycles), B052 (blood-fog core), C610 (phase attacks)
+    bosses = { cp_B700 = true, cp_C100 = true, cp_B800 = true, cp_C510 = true, cp_C900 = true, cp_D100 = true, cp_D110 = true,
         cp_B052 = true, cp_C610 = true },
     stats = { sent = 0, puppets = 0, owned = 0, dmg_sent = 0, dmg_applied = 0, handovers = 0 },
     -- one-PC test (dev bridge only): with the self test on, enemy `src` (ours) is sent through the
@@ -1201,10 +1273,12 @@ local function ctl_request(ctl, method)
 end
 
 local function set_ai(upd, go, on)
-    for _, getter in ipairs({ "get_ThinkDriver", "get_LockOnTargetDriver" }) do
-        local d = upd:call(getter)
-        if d then d:call("set_IsEnable", on) end
+    for _, getter in ipairs({ "get_ThinkDriver", "get_LockOnTargetDriver",
+        "get_TurnDriver", "get_EvaluateNarrowAreaDriver", "get_LookbackDriver" }) do
+        local ok, d = pcall(upd.call, upd, getter)
+        if ok and d then pcall(d.call, d, "set_IsEnable", on) end
     end
+    if not on then pcall(upd.call, upd, "set_DoorCandidate", nil) end
     local oa = go:call("getComponent(System.Type)", TYPE_OUT_OF_AREA)
     if oa then oa:call("set_IsEnable", on) end
 end
@@ -1224,9 +1298,9 @@ enemies_reset = function(scene_alive)
         if scene_alive then release_puppet(id, true) end
     end
     foes.puppets, foes.hp_owner, foes.ctl_owner, foes.states, foes.joints = {}, {}, {}, {}, {}
-    foes.index, foes.index_t, foes.skel_sent, foes.owner, foes.presence = {}, 0, {}, {}, {}
+    foes.index, foes.index_t, foes.skel_sent, foes.owner, foes.assigned, foes.presence = {}, 0, {}, {}, {}, {}
     foes.dead, foes.peer_dead, foes.peer_killed = {}, {}, {}
-    foes.peer_kill_t, foes.peer_kill_tries, foes.dead_sent_for, foes.next_dead_scan = {}, {}, nil, 0
+    foes.peer_kill_t, foes.peer_kill_tries, foes.dead_sent_peers, foes.next_dead_scan = {}, {}, {}, 0
 end
 
 -- Only after the spawn has completed with its AI on: turning AI off earlier leaves it asleep.
@@ -1237,12 +1311,21 @@ local function puppetize(id, e, wake)
     local go = ctl and ctl:call("getSpawnInstance")
     if go == nil or not ctl:call("get_HasCompletedSpawn") then return end
     if not go:call("get_UpdateSelf") then
+        pcall(go.call, go, "set_DrawSelf", false)
         if wake then go:call("set_UpdateSelf", true) end
         return
     end
     local upd = e.ctx:call("get_CharacterUpdaterBase")
     if upd == nil then return end
     set_ai(upd, go, false)
+    local st = foes.states[id]
+    local s = st and st.snaps and st.snaps[#st.snaps]
+    if s and s.pos then
+        local cm = character_manager()
+        if cm then pcall(cm.call, cm, WARP_SIG, e.ctx:call("get_ID"), nullable_vec3(s.pos), nullable_quat(s.rot)) end
+    else
+        pcall(go.call, go, "set_DrawSelf", false)
+    end
     local hp = e.ctx:call("get_HitPoint")
     local pup = { e = e, ctl = ctl, go = go, upd = upd, kind = e.kind, hp_addr = addr(hp), ctl_addr = addr(ctl) }
     foes.puppets[id] = pup
@@ -1308,52 +1391,90 @@ local function send_skeleton(kind, names, to)
 end
 
 local function peer_position()
-    local p = foes.peer_id and peers[foes.peer_id]
-    return p and #p.snaps > 0 and p.snaps[#p.snaps].pos or nil, p
+    local best, best_p
+    local my = me.go and me.go:call("get_Transform"):call("get_Position")
+    for _, p in pairs(foes.chapter_peers) do
+        local s = #p.snaps > 0 and p.snaps[#p.snaps]
+        if s then
+            local d = my and (s.pos - my):length() or 0
+            if best_p == nil or d < best then best, best_p = d, p end
+        end
+    end
+    if best_p == nil then best_p = foes.peer_id and peers[foes.peer_id] end
+    return best_p and #best_p.snaps > 0 and best_p.snaps[#best_p.snaps].pos or nil, best_p
 end
 
 local function send_owned(t_now)
     if t_now < foes.next_send then return end
     foes.next_send = t_now + 1 / math.max(1, cfg.enemy_hz)
-    local ppos = peer_position()
     local live = {}
     for id, e in pairs(foes.index) do
         local ours = foes.test == nil and foes.owner[id] ~= false or (foes.test and id == foes.test.src)
-        if ours and e.ctx:call("get_IsSpawn") then
-            local go = e.ctx:call("get_GameObject")
-            if go then
-                local pos = go:call("get_Transform"):call("get_Position")
-                -- bosses first: they always get their full skeleton
-                local d = foes.bosses[e.kind] and -1 or ppos and (pos - ppos):length() or 0
-                live[#live + 1] = { id = id, e = e, go = go, pos = pos, d = d }
+        local ok_sp, is_sp = pcall(e.ctx.call, e.ctx, "get_IsSpawn")
+        if ours and ok_sp and is_sp then
+            local ok_g, go = pcall(e.ctx.call, e.ctx, "get_GameObject")
+            local ok_p, pos = pcall(function() return go and go:call("get_Transform"):call("get_Position") end)
+            if ok_g and go and ok_p and pos then
+                local d = 1e9
+                for _, p in pairs(foes.chapter_peers) do
+                    local s = #p.snaps > 0 and p.snaps[#p.snaps]
+                    if s then d = math.min(d, (pos - s.pos):length()) end
+                end
+                if d == 1e9 then d = 0 end
+                local boss = foes.bosses[e.kind] == true
+                live[#live + 1] = { id = id, e = e, go = go, pos = pos, d = boss and -1000 or d, boss = boss }
             end
         end
     end
     table.sort(live, function(a, b) return a.d < b.d end)
     foes.stats.owned = #live
-    for i, x in ipairs(live) do
-        local rot = x.go:call("get_Transform"):call("get_Rotation")
-        local hp = x.e.ctx:call("get_HitPoint")
-        local flags = F_SPAWNED | (x.e.ctx:call("get_IsDead") and F_DEAD or 0)
-        local jt = i <= cfg.enemy_posed and enemy_joints(x.go, x.e.kind) or nil
-        if jt then flags = flags | F_POSE end
-        local q = {}
-        pack_quat(rot, q)
-        local msg = string.pack(ENEMY_HEAD, MSG_ENEMY, foes.seq, t_now, me.chapter, x.id, x.e.kind, flags,
-            x.pos.x, x.pos.y, x.pos.z, q[1], q[2], q[3], q[4], hp and hp:call("get_CurrentHitPoint") or 0)
-        if jt then
-            local hip = jt.hip and jt.hip:call("get_LocalPosition") or Vector3f.new(0, 0, 0)
-            local jq = {}
-            for _, j in ipairs(jt.list) do pack_quat(j:call("get_LocalRotation"), jq) end
-            msg = msg .. string.pack("<fffB", hip.x, hip.y, hip.z, #jt.list)
-                .. string.pack("<" .. string.rep("h", #jq), table.unpack(jq))
-            if not foes.skel_sent[x.e.kind] then
-                foes.skel_sent[x.e.kind] = true
-                send_skeleton(x.e.kind, jt.names, foes.peer_id)
+    local non_boss = 0
+    for _, x in ipairs(live) do
+        if not x.boss then non_boss = non_boss + 1 end
+        local ok_r, rot = pcall(function() return x.go:call("get_Transform"):call("get_Rotation") end)
+        local ok_h, hp = pcall(x.e.ctx.call, x.e.ctx, "get_HitPoint")
+        local ok_d, dead = pcall(x.e.ctx.call, x.e.ctx, "get_IsDead")
+        if ok_r and rot then
+            local flags = F_SPAWNED | ((ok_d and dead) and F_DEAD or 0)
+            local want_pose = x.boss or non_boss <= cfg.enemy_posed
+            local jt = want_pose and enemy_joints(x.go, x.e.kind) or nil
+            if jt then flags = flags | F_POSE end
+            local q = {}
+            pack_quat(rot, q)
+            local msg = string.pack(ENEMY_HEAD, MSG_ENEMY, foes.seq, t_now, me.chapter, x.id, x.e.kind, flags,
+                x.pos.x, x.pos.y, x.pos.z, q[1], q[2], q[3], q[4], (ok_h and hp and hp:call("get_CurrentHitPoint")) or 0)
+            if jt then
+                local ok_hlp, hip = pcall(function() return jt.hip and jt.hip:call("get_LocalPosition") end)
+                hip = (ok_hlp and hip) or Vector3f.new(0, 0, 0)
+                local jq = {}
+                local ok_jq = pcall(function()
+                    for _, j in ipairs(jt.list) do pack_quat(j:call("get_LocalRotation"), jq) end
+                end)
+                if ok_jq and #jq > 0 then
+                    msg = msg .. string.pack("<fffB", hip.x, hip.y, hip.z, #jt.list)
+                        .. string.pack("<" .. string.rep("h", #jq), table.unpack(jq))
+                end
+            end
+            if foes.test then
+                if jt and not (foes.skel_sent[foes.peer_id] and foes.skel_sent[foes.peer_id][x.e.kind]) then
+                    foes.skel_sent[foes.peer_id] = foes.skel_sent[foes.peer_id] or {}
+                    foes.skel_sent[foes.peer_id][x.e.kind] = true
+                    send_skeleton(x.e.kind, jt.names, foes.peer_id)
+                end
+                local n = net.send(msg, false, CH_ENEMY, foes.peer_id)
+                stats.tx, stats.tx_bytes = stats.tx + n, stats.tx_bytes + #msg * n
+            else
+                for pid in pairs(foes.chapter_peers) do
+                    if jt and not (foes.skel_sent[pid] and foes.skel_sent[pid][x.e.kind]) then
+                        foes.skel_sent[pid] = foes.skel_sent[pid] or {}
+                        foes.skel_sent[pid][x.e.kind] = true
+                        send_skeleton(x.e.kind, jt.names, pid)
+                    end
+                    local n = net.send(msg, false, CH_ENEMY, pid)
+                    stats.tx, stats.tx_bytes = stats.tx + n, stats.tx_bytes + #msg * n
+                end
             end
         end
-        local n = net.send(msg, false, CH_ENEMY, foes.peer_id)
-        stats.tx, stats.tx_bytes = stats.tx + n, stats.tx_bytes + #msg * n
     end
     foes.seq = (foes.seq + 1) % 65536
 end
@@ -1365,25 +1486,68 @@ local function send_presence(t_now)
     local t = {}
     local n = 0
     for id, e in pairs(foes.index) do
-        if e.ctx:call("get_IsSpawn") and n < 64 then
-            local go = e.ctx:call("get_GameObject")
-            if go then
-                local p = go:call("get_Transform"):call("get_Position")
-                t[#t + 1] = string.pack("<s1fffB", id, p.x, p.y, p.z, e.ctx:call("get_IsDead") and 1 or 0)
+        local ok_sp, is_sp = pcall(e.ctx.call, e.ctx, "get_IsSpawn")
+        if ok_sp and is_sp and n < 64 then
+            local ok_p, p = pcall(function()
+                local go = e.ctx:call("get_GameObject")
+                return go and go:call("get_Transform"):call("get_Position")
+            end)
+            if ok_p and p then
+                local ok_d, dead = pcall(e.ctx.call, e.ctx, "get_IsDead")
+                t[#t + 1] = string.pack("<s1fffB", id, p.x, p.y, p.z, (ok_d and dead) and 1 or 0)
                 n = n + 1
             end
         end
     end
-    send_ctrl(string.pack("<Bs1B", MSG_ENEMY_PRESENCE, me.chapter, n) .. table.concat(t), foes.peer_id)
+    local hp_id = session.status and session.status.owner
+    local hp = hp_id and hp_id ~= "" and foes.chapter_peers[hp_id]
+    if hp then
+        send_ctrl(string.pack("<Bs1B", MSG_ENEMY_PRESENCE, me.chapter, n) .. table.concat(t), hp_id)
+    end
 end
 
 -- arbiter ----------------------------------------------------------------------------------------
 
-local function send_owners(changes)
+local function send_owners(changes, to)
     if #changes == 0 then return end
     local t = { string.pack("<BH", MSG_ENEMY_OWNERS, #changes) }
     for _, c in ipairs(changes) do t[#t + 1] = string.pack("<s1B", c[1], c[2] and 1 or 0) end
-    send_ctrl(table.concat(t), foes.peer_id)
+    send_ctrl(table.concat(t), to or foes.peer_id)
+end
+
+-- Multi-player owner decision across 1..4 candidates ({ id, dist, here, down }).
+foes.owner_decision_multi = function(cur_id, dead, boss, cands)
+    if #cands <= 1 then return cands[1] and cands[1].id or "HOST" end
+    local cur_c
+    for _, c in ipairs(cands) do if c.id == cur_id then cur_c = c break end end
+    if dead then
+        if cur_c and cur_c.here then return cur_id end
+        for _, c in ipairs(cands) do if c.here then return c.id end end
+        return cur_id or cands[1].id
+    end
+    local best_up, best_any
+    for _, c in ipairs(cands) do
+        if c.here then
+            if best_any == nil or c.dist < best_any.dist then best_any = c end
+            if not c.down and (best_up == nil or c.dist < best_up.dist) then best_up = c end
+        end
+    end
+    local pool_best = best_up or best_any
+    if pool_best == nil then return cur_id or cands[1].id end
+    if boss and cur_c ~= nil then
+        if cur_c.here and not cur_c.down then
+            if cur_c.dist > 20 and best_up and best_up.dist < 8 then return best_up.id end
+            return cur_id
+        end
+        return pool_best.id
+    end
+    if cur_c and cur_c.here and not cur_c.down then
+        if best_up and best_up.id ~= cur_id and best_up.dist + OWNER_HYSTERESIS < cur_c.dist then
+            return best_up.id
+        end
+        return cur_id
+    end
+    return pool_best.id
 end
 
 -- Who should run an enemy (true = the arbiter, false = the other player). cur: current owner or nil.
@@ -1417,61 +1581,95 @@ local function owner_decision(cur, together, dead, dme, dpeer, boss, here, there
     return cur
 end
 
--- Every spawned enemy (ours, or reported by the guest) goes to whoever is nearer.
+-- Every spawned enemy (ours, or reported by any guest in this chapter) goes to whoever is nearer.
 local function arbitrate(t_now)
     if t_now < foes.next_arbitrate then return end
     foes.next_arbitrate = t_now + 0.5
-    local ppos, p = peer_position()
-    local my = me.go:call("get_Transform"):call("get_Position")
-    local together = p ~= nil and p.chapter == me.chapter and ppos ~= nil
-    local changes = {}
+    local ok_my, my = pcall(function() return me.go and me.go:call("get_Transform"):call("get_Position") end)
+    if not ok_my or my == nil then return end
+    local me_down = me.down == true or me.dead == true
+    local plist = {}
+    for pid, p in pairs(foes.chapter_peers) do
+        local s = #p.snaps > 0 and p.snaps[#p.snaps]
+        if s then
+            plist[#plist + 1] = { id = pid, pos = s.pos, down = ((p.flags or 0) & (FLAG_DOWN | 1024)) ~= 0 }
+        end
+    end
+    local per_peer = {}
+    for _, pp in ipairs(plist) do per_peer[pp.id] = {} end
     local seen = {}
     local function decide(id, pos, dead, kind, here)
         seen[id] = true
-        local cur = foes.owner[id]
-        local pr = foes.presence[id]
-        local there = pr ~= nil and t_now - pr.t < 1.5
-        local want = (dead or foes.dead[id]) and here
-            or owner_decision(cur, together, dead, together and (pos - my):length() or 0, together and (pos - ppos):length() or 0,
-                foes.bosses[kind] == true, here, there, me.down == true or me.dead == true,
-                p ~= nil and (p.flags or 0) & (FLAG_DOWN | 1024) ~= 0)
-        if want ~= cur then
-            set_owner(id, want)
-            changes[#changes + 1] = { id, not want } -- sent from the guest's point of view
+        local dead_flag = dead or foes.dead[id]
+        local cur_id = foes.assigned[id]
+        if cur_id == nil and foes.owner[id] == true then cur_id = "HOST" end
+        local cands = { { id = "HOST", dist = (pos - my):length(), here = here, down = me_down } }
+        for _, pp in ipairs(plist) do
+            local pr = foes.presence[pp.id] and foes.presence[pp.id][id]
+            local there = pr ~= nil and t_now - pr.t < 1.5
+            local epos = there and pr.pos or pos
+            cands[#cands + 1] = { id = pp.id, dist = (epos - pp.pos):length(), here = there, down = pp.down }
+        end
+        local want_id
+        if dead_flag and here then
+            want_id = "HOST"
+        else
+            want_id = foes.owner_decision_multi(cur_id, dead_flag == true, foes.bosses[kind] == true, cands)
+        end
+        if want_id ~= cur_id then
+            foes.assigned[id] = want_id
+            set_owner(id, want_id == "HOST")
+            for pid, ch in pairs(per_peer) do
+                ch[#ch + 1] = { id, want_id == pid }
+            end
         end
     end
     for id, e in pairs(foes.index) do
-        if e.ctx:call("get_IsSpawn") then
-            local go = e.ctx:call("get_GameObject")
-            if go then decide(id, go:call("get_Transform"):call("get_Position"), e.ctx:call("get_IsDead"), e.kind, true) end
-        elseif e.ctx:call("get_IsDead") or foes.dead[id] then
+        local ok_sp, is_sp = pcall(e.ctx.call, e.ctx, "get_IsSpawn")
+        if ok_sp and is_sp then
+            local ok_g, go = pcall(e.ctx.call, e.ctx, "get_GameObject")
+            local ok_p, p = pcall(function() return go and go:call("get_Transform"):call("get_Position") end)
+            if ok_g and go and ok_p and p then
+                local ok_d, dead = pcall(e.ctx.call, e.ctx, "get_IsDead")
+                decide(id, p, ok_d and dead or false, e.kind, true)
+            end
+        elseif (pcall(e.ctx.call, e.ctx, "get_IsDead") and e.ctx:call("get_IsDead")) or foes.dead[id] then
             foes.dead[id] = true
             seen[id] = true
-            if foes.owner[id] ~= true then
+            if foes.assigned[id] ~= "HOST" then
+                foes.assigned[id] = "HOST"
                 set_owner(id, true)
-                changes[#changes + 1] = { id, false }
+                for pid, ch in pairs(per_peer) do ch[#ch + 1] = { id, false } end
             end
         end
     end
-    for id, pr in pairs(foes.presence) do
-        if not seen[id] and t_now - pr.t < 1.5 then
-            if foes.dead[id] then
-                if foes.owner[id] ~= true then
-                    set_owner(id, true)
-                    changes[#changes + 1] = { id, false }
+    for pid, pmap in pairs(foes.presence) do
+        if foes.chapter_peers[pid] then
+            for id, pr in pairs(pmap) do
+                if not seen[id] and t_now - pr.t < 1.5 then
+                    if foes.dead[id] then
+                        if foes.assigned[id] ~= "HOST" then
+                            foes.assigned[id] = "HOST"
+                            set_owner(id, true)
+                            for opid, ch in pairs(per_peer) do ch[#ch + 1] = { id, false } end
+                        end
+                    else
+                        decide(id, pr.pos, pr.dead, foes.index[id] and foes.index[id].kind, false)
+                    end
                 end
-            else
-                decide(id, pr.pos, pr.dead, foes.index[id] and foes.index[id].kind, false)
             end
         end
     end
-    -- a full list now and then, in case something was missed
     if t_now >= foes.next_full_owners then
         foes.next_full_owners = t_now + 5
-        changes = {}
-        for id, mine in pairs(foes.owner) do changes[#changes + 1] = { id, not mine } end
+        for pid, ch in pairs(per_peer) do
+            for i = 1, #ch do ch[i] = nil end
+            for id, wid in pairs(foes.assigned) do ch[#ch + 1] = { id, wid == pid } end
+        end
     end
-    send_owners(changes)
+    for pid, ch in pairs(per_peer) do
+        send_owners(ch, pid)
+    end
 end
 
 -- receiving --------------------------------------------------------------------------------------
@@ -1494,7 +1692,12 @@ local function read_enemy(data)
 end
 
 enemy_recv = function(from, data, t_now)
-    if not foes.active or from ~= foes.peer_id then return end
+    if not foes.active then return end
+    if foes.test then
+        if from ~= foes.peer_id then return end
+    elseif not foes.chapter_peers[from] then
+        return
+    end
     local ok, s = pcall(read_enemy, data)
     if not ok then return end
     if foes.test then
@@ -1509,7 +1712,7 @@ enemy_recv = function(from, data, t_now)
         st = { snaps = {}, last = 0 }
         foes.states[s.id] = st
     end
-    st.last, st.kind, st.flags, st.hp, st.chapter = t_now, s.kind, s.flags, s.hp, s.chapter
+    st.last, st.kind, st.flags, st.hp, st.chapter, st.owner_id = t_now, s.kind, s.flags, s.hp, s.chapter, from
     local snaps = st.snaps
     if #snaps > 0 and s.t <= snaps[#snaps].t then return end
     snaps[#snaps + 1] = s
@@ -1517,7 +1720,12 @@ enemy_recv = function(from, data, t_now)
 end
 
 enemy_ctrl = function(from, kind, data)
-    if not foes.active or from ~= foes.peer_id then return end
+    if not foes.active then return end
+    if foes.test then
+        if from ~= foes.peer_id then return end
+    elseif not (peers[from] and from ~= LOOPBACK_ID) then
+        return
+    end
     if kind == MSG_ENEMY_SKEL then
         local _, k, n, pos = string.unpack("<Bs1B", data)
         local names = {}
@@ -1531,7 +1739,7 @@ enemy_ctrl = function(from, kind, data)
         for _, j in pairs(foes.joints) do
             if j.kind == k then return send_skeleton(k, j.names, from) end
         end
-        foes.skel_sent[k] = nil -- sent with the next pose of that kind
+        if foes.skel_sent[from] then foes.skel_sent[from][k] = nil end
     elseif kind == MSG_ENEMY_DAMAGE then
         local _, id, which, dmg, b1, b2 = string.unpack("<Bs1Bi4BB", data)
         if foes.test and id == foes.test.dst then id = foes.test.src end
@@ -1552,13 +1760,15 @@ enemy_ctrl = function(from, kind, data)
     elseif kind == MSG_ENEMY_PRESENCE then
         if not foes.arbiter then return end
         local _, chapter, n, pos = string.unpack("<Bs1B", data)
-        if chapter ~= me.chapter then foes.presence = {} return end
+        if chapter ~= me.chapter then foes.presence[from] = {} return end
+        local pmap = {}
         local t = now()
         for _ = 1, n do
             local id, x, y, z, dead
             id, x, y, z, dead, pos = string.unpack("<s1fffB", data, pos)
-            foes.presence[id] = { pos = Vector3f.new(x, y, z), dead = dead == 1, t = t }
+            pmap[id] = { pos = Vector3f.new(x, y, z), dead = dead == 1, t = t }
         end
+        foes.presence[from] = pmap
     elseif kind == MSG.ENEMIES_DEAD then
         local _, chapter, n, pos = string.unpack("<Bs1H", data)
         if chapter ~= me.chapter then return end
@@ -1577,8 +1787,12 @@ local function forward_damage(which)
         local id = foes.hp_owner[sdk.to_int64(args[2])]
         if id == nil then return end
         if #foes.dmg_out < 64 then
-            foes.dmg_out[#foes.dmg_out + 1] = string.pack("<Bs1Bi4BB", MSG_ENEMY_DAMAGE, id, which,
-                int32(sdk.to_int64(args[3])), sdk.to_int64(args[4]) & 1, sdk.to_int64(args[5]) & 1)
+            local st = foes.states[id]
+            foes.dmg_out[#foes.dmg_out + 1] = {
+                to = st and st.owner_id or foes.peer_id,
+                blob = string.pack("<Bs1Bi4BB", MSG_ENEMY_DAMAGE, id, which,
+                    int32(sdk.to_int64(args[3])), sdk.to_int64(args[4]) & 1, sdk.to_int64(args[5]) & 1)
+            }
         end
         return sdk.PreHookResult.SKIP_ORIGINAL
     end
@@ -1592,7 +1806,8 @@ local function guard_suspend(args)
     if foes.self_call or not foes.active then return end
     local id = foes.ctl_owner[sdk.to_int64(args[2])]
     local st = id and foes.states[id]
-    if st and st.flags & F_SPAWNED ~= 0 and now() - st.last < 1.0 then
+    local grace = st and foes.bosses[st.kind] and 5.0 or 1.5
+    if st and st.flags & F_SPAWNED ~= 0 and now() - st.last < grace then
         return sdk.PreHookResult.SKIP_ORIGINAL
     end
 end
@@ -1611,8 +1826,8 @@ local function sample(snaps, rt)
     return a, b, f
 end
 
-local function peer_render_time(t_now)
-    local p = foes.peer_id and peers[foes.peer_id]
+local function peer_render_time(t_now, pid)
+    local p = (pid and peers[pid]) or (foes.peer_id and peers[foes.peer_id])
     if p == nil or p.off == nil then return nil end
     return t_now - p.off - cfg.interp_delay
 end
@@ -1715,12 +1930,14 @@ local function enemies_tick(t_now)
             local st = foes.states[id]
             if foes.owner[id] == false and not e.ctx:call("get_IsDead") and not foes.peer_dead[id]
                 and not (st and st.flags & F_DEAD ~= 0) then
+                local boss = foes.bosses[e.kind] == true
                 if foes.puppets[id] == nil then
-                    puppetize(id, e, st ~= nil and t_now - st.last < 1.0 and st.flags & F_SPAWNED ~= 0)
+                    puppetize(id, e, st ~= nil and t_now - st.last < (boss and 2.5 or 1.2) and st.flags & F_SPAWNED ~= 0)
                 end
-                if st == nil or t_now - st.last > 3 then
+                local orphan_limit = boss and 8.0 or 3.0
+                if st == nil or t_now - st.last > orphan_limit then
                     e.orphan_since = e.orphan_since or t_now
-                    if t_now - e.orphan_since > 3 then
+                    if t_now - e.orphan_since > orphan_limit then
                         local ctl = spawn_control(e)
                         if ctl then ctl_request(ctl, "requestSuspend") end
                         release_puppet(id, false)
@@ -1736,12 +1953,14 @@ local function enemies_tick(t_now)
     for id, pup in pairs(foes.puppets) do
         count = count + 1
         local st = foes.states[id]
-        local has = st ~= nil and #st.snaps > 0 and t_now - st.last < 1.0
+        local boss = foes.bosses[pup.kind] == true
+        local has = st ~= nil and #st.snaps > 0 and t_now - st.last < (boss and 2.5 or 1.2)
         local go = pup.go
         if not go:call("get_UpdateSelf") then go:call("set_UpdateSelf", true) end
         if go:call("get_DrawSelf") ~= has then go:call("set_DrawSelf", has) end
         if has and cm then
-            local a, b, f = sample(st.snaps, rt or st.snaps[#st.snaps].t)
+            local rt_p = peer_render_time(t_now, st.owner_id)
+            local a, b, f = sample(st.snaps, rt_p or st.snaps[#st.snaps].t)
             local pos = a.pos + (b.pos - a.pos) * f
             if foes.test and foes.test.offset then pos = pos + foes.test.offset end
             pcall(cm.call, cm, WARP_SIG, pup.e.ctx:call("get_ID"), nullable_vec3(pos), nullable_quat(a.rot:slerp(b.rot, f)))
@@ -1750,13 +1969,13 @@ local function enemies_tick(t_now)
     foes.stats.puppets = count
 end
 
-local function build_jmap(pup)
+local function build_jmap(pup, owner_id)
     local names = foes.names[pup.kind]
     if names == nil then
         local t = now()
         if t - (foes.asked[pup.kind] or 0) > 2 then
             foes.asked[pup.kind] = t
-            send_ctrl(string.pack("<Bs1", MSG_REQ_ENEMY_SKEL, pup.kind), foes.peer_id)
+            send_ctrl(string.pack("<Bs1", MSG_REQ_ENEMY_SKEL, pup.kind), owner_id or foes.peer_id)
         end
         return
     end
@@ -1770,14 +1989,15 @@ end
 
 -- After animation: the owner's skeleton over the puppet's own (stepped at the owner's send rate).
 local function puppets_pose(t_now)
-    local rt = peer_render_time(t_now)
     for id, pup in pairs(foes.puppets) do
         local st = foes.states[id]
-        if st and #st.snaps > 0 and t_now - st.last < 1.0 then
+        local grace = foes.bosses[pup.kind] and 2.5 or 1.2
+        if st and #st.snaps > 0 and t_now - st.last < grace then
+            local rt = peer_render_time(t_now, st.owner_id)
             local a, b, f = sample(st.snaps, rt or st.snaps[#st.snaps].t)
             local s = (f >= 0.5 and b.j) and b or (a.j and a or b)
             if s.j then
-                if pup.jmap == nil then build_jmap(pup) end
+                if pup.jmap == nil then build_jmap(pup, st.owner_id) end
                 if pup.jmap then
                     for i, j in ipairs(pup.jmap) do
                         if j and s.j[i] then j:call("set_LocalRotation", s.j[i]) end
@@ -1791,19 +2011,38 @@ end
 
 local function enemies_session(st_net)
     local active, arbiter, peer_id = false, false, nil
+    local cpeers, ids = {}, {}
     if cfg.enemy_sync and st_net and st_net.state == "in_lobby" and session.last_members ~= "" then
         for _, m in ipairs(st_net.members or {}) do
-            if m.id ~= st_net.me then peer_id = m.id break end
+            if m.id ~= st_net.me then
+                peer_id = peer_id or m.id
+                local p = peers[m.id]
+                if p and (p.chapter == me.chapter or p.chapter == "") and now() - (p.last or 0) < 6 then
+                    cpeers[m.id] = p
+                    ids[#ids + 1] = m.id
+                end
+            end
         end
         active, arbiter = peer_id ~= nil, st_net.is_host
     elseif foes.test and loopback then
         active, arbiter, peer_id = true, false, LOOPBACK_ID
     end
+    table.sort(ids)
+    local key = table.concat(ids, ",")
     if active ~= foes.active or peer_id ~= foes.peer_id then
         if foes.active then enemies_reset(me.go ~= nil) end
         foes.active, foes.peer_id = active, peer_id
         say("shared enemies: %s", active and (foes.test and "test" or (arbiter and "on (you decide who runs each enemy)" or "on")) or "off")
+    elseif key ~= foes.chapter_key then
+        -- Clear stale presence / skeleton caches for peers that left this chapter
+        for pid in pairs(foes.presence) do
+            if not cpeers[pid] then foes.presence[pid] = nil end
+        end
+        for pid in pairs(foes.skel_sent) do
+            if not cpeers[pid] then foes.skel_sent[pid] = nil end
+        end
     end
+    foes.chapter_peers, foes.chapter_key = cpeers, key
     foes.arbiter = arbiter
     if foes.test then
         foes.owner[foes.test.src], foes.owner[foes.test.dst] = true, false
@@ -1818,8 +2057,13 @@ end
 
 foes.sync_dead = function(t_now)
     if me.chapter == "" or foes.test ~= nil then return end
-    local need_full = foes.dead_sent_for ~= foes.peer_id
-    if not need_full and t_now < (foes.next_dead_scan or 0) then return end
+    local need_full_peers = {}
+    for pid, p in pairs(foes.chapter_peers) do
+        if p.chapter == me.chapter and not foes.dead_sent_peers[pid] then
+            need_full_peers[#need_full_peers + 1] = pid
+        end
+    end
+    if #need_full_peers == 0 and t_now < (foes.next_dead_scan or 0) then return end
     foes.next_dead_scan = t_now + 0.5
     refresh_index(t_now)
     if next(foes.index) == nil then return end
@@ -1830,24 +2074,36 @@ foes.sync_dead = function(t_now)
             newly[#newly + 1] = id
         end
     end
-    local to_send = need_full and {} or newly
-    if need_full then
-        foes.dead_sent_for = foes.peer_id
-        for id in pairs(foes.dead) do to_send[#to_send + 1] = id end
+    if #newly > 0 then
+        for i = 1, #newly, 50 do
+            local j = math.min(#newly, i + 49)
+            local t = { string.pack("<Bs1H", MSG.ENEMIES_DEAD, me.chapter, j - i + 1) }
+            for k = i, j do t[#t + 1] = string.pack("<s1", newly[k]) end
+            local blob = table.concat(t)
+            for pid in pairs(foes.chapter_peers) do
+                if foes.dead_sent_peers[pid] then send_ctrl(blob, pid) end
+            end
+        end
     end
-    for i = 1, #to_send, 50 do
-        local j = math.min(#to_send, i + 49)
-        local t = { string.pack("<Bs1H", MSG.ENEMIES_DEAD, me.chapter, j - i + 1) }
-        for k = i, j do t[#t + 1] = string.pack("<s1", to_send[k]) end
-        send_ctrl(table.concat(t), foes.peer_id)
+    if #need_full_peers > 0 then
+        local all_dead = {}
+        for id in pairs(foes.dead) do all_dead[#all_dead + 1] = id end
+        for _, pid in ipairs(need_full_peers) do
+            foes.dead_sent_peers[pid] = true
+            for i = 1, #all_dead, 50 do
+                local j = math.min(#all_dead, i + 49)
+                local t = { string.pack("<Bs1H", MSG.ENEMIES_DEAD, me.chapter, j - i + 1) }
+                for k = i, j do t[#t + 1] = string.pack("<s1", all_dead[k]) end
+                send_ctrl(table.concat(t), pid)
+            end
+        end
     end
 end
 
 -- called after animation
 local function enemies_late(t_now)
     if not foes.active or me.go == nil then return end
-    local p = peers[foes.peer_id]
-    local together = foes.test ~= nil or (p ~= nil and p.chapter == me.chapter)
+    local together = foes.test ~= nil or next(foes.chapter_peers) ~= nil
     if foes.arbiter and not foes.test then arbitrate(t_now) end
     if together then
         send_owned(t_now)
@@ -1858,7 +2114,7 @@ local function enemies_late(t_now)
     if #foes.dmg_out > 0 then
         local out = foes.dmg_out
         foes.dmg_out = {}
-        for _, blob in ipairs(out) do send_ctrl(blob, foes.peer_id) end
+        for _, item in ipairs(out) do send_ctrl(item.blob, item.to) end
         foes.stats.dmg_sent = foes.stats.dmg_sent + #out
     end
 end
@@ -1930,20 +2186,24 @@ local function id_string(holder)
     return ok and id or nil
 end
 
-local function refresh_world(t_now)
-    if t_now < world.index_t and world.index_chapter == me.chapter then return end
-    world.index_t, world.index_chapter = t_now + 5, me.chapter
+local function refresh_world(t_now, force)
+    if not force and t_now < world.index_t and world.index_chapter == me.chapter then return end
     local doors, door_ids, items, item_ids = {}, {}, {}, {}
     for _, d in ipairs(scene_components(TYPE_DOOR)) do
-        local core = d:call("get_GameObject"):call("getComponent(System.Type)", TYPE_GIMMICK_CORE)
-        local id = core and id_string(core)
-        if id then doors[id], door_ids[d:get_address()] = d, id end
+        local ok_id, id = pcall(function()
+            local core = d:call("get_GameObject"):call("getComponent(System.Type)", TYPE_GIMMICK_CORE)
+            return core and id_string(core) or nil
+        end)
+        if ok_id and id then doors[id], door_ids[d:get_address()] = d, id end
     end
     for _, it in ipairs(scene_components(TYPE_ITEM)) do
         local id = id_string(it)
         if id then items[id], item_ids[it:get_address()] = it, id end
     end
     world.doors, world.door_ids, world.items, world.item_ids = doors, door_ids, items, item_ids
+    local warming = t_now - (me.loaded_at or 0) < 12 or (world.angle and world.angle.pending and next(world.angle.pending) ~= nil)
+    world.index_t = t_now + ((next(doors) ~= nil and not warming) and 5 or 0.5)
+    world.index_chapter = me.chapter
 end
 
 world.scene_components = scene_components
@@ -2012,8 +2272,9 @@ for _, m in ipairs(sdk.find_type_definition("app.GmDoorV3"):get_methods()) do
             local id = world.door_ids[sdk.to_int64(args[2])]
             local d = id and world.doors[id]
             if d == nil then return end
-            local dp = d:call("get_GameObject"):call("get_Transform"):call("get_Position")
-            if (dp - me.go:call("get_Transform"):call("get_Position")):length() < 2.5 then
+            local ok_dp, dp = pcall(function() return d:call("get_GameObject"):call("get_Transform"):call("get_Position") end)
+            local ok_mp, mp = pcall(function() return me.go and me.go:call("get_Transform"):call("get_Position") end)
+            if ok_dp and ok_mp and dp and mp and (dp - mp):length() < 2.5 then
                 world.mine_at = world.mine_at or {}
                 world.mine_at[id] = now() + 1.5 -- the hand's turn takes a while
             end
@@ -2022,18 +2283,34 @@ for _, m in ipairs(sdk.find_type_definition("app.GmDoorV3"):get_methods()) do
 end
 
 -- the angles of the doors moving here, and the partner's we turn our copies to
-world.angle = { last = {}, moving = {}, sent_at = {}, drive = {}, next = 0, late_t = nil }
+world.angle = { last = {}, moving = {}, sent_at = {}, drive = {}, pending = {}, next = 0, late_t = nil }
 local DOOR_SEND_HZ, DOOR_DEG_PER_S = 15, 360
 world.angle_scan = function(t_now)
     local A = world.angle
     if t_now < A.next then return end
     A.next = t_now + 1 / DOOR_SEND_HZ
+    local ready_peers = {}
+    for pid, p in pairs(peers) do
+        if pid ~= LOOPBACK_ID and p.chapter == me.chapter and #p.snaps > 0 then ready_peers[#ready_peers + 1] = pid end
+    end
+    table.sort(ready_peers)
+    local pkey = (#ready_peers > 0 and next(world.doors) ~= nil) and (me.chapter .. "|" .. table.concat(ready_peers, ",")) or nil
+    local sync_init = pkey ~= nil and pkey ~= A.init_key
+    if sync_init then A.init_key = pkey end
     for id, d in pairs(world.doors) do
-        local ok, a = pcall(d.get_field, d, "_CurrAngle")
+        local okb, blk = pcall(function()
+            if d:call("get_IsActionTypeLock") == true or d:get_field("_IsOperateBlock") == true then return true end
+            local dd = d:get_field("_GmDoorData")
+            return dd and dd:get_field("_IsConstMode") == true
+        end)
+        local ok, a = false, nil
+        if not (okb and blk) then ok, a = pcall(d.get_field, d, "_CurrAngle") end
         if ok and type(a) == "number" then
             local la = A.last[id]
             A.last[id] = a
-            if A.drive[id] == nil and t_now - (A.driven_at and A.driven_at[id] or -10) > 0.5 and #world.out < 48 then
+            if sync_init and math.abs(a) > 5.0 and #world.out < 48 then
+                world.out[#world.out + 1] = string.pack("<Bs1s1fB", MSG.DOOR_ANGLE, me.chapter, id, a, 1)
+            elseif A.drive[id] == nil and t_now - (A.driven_at and A.driven_at[id] or -10) > 0.5 and #world.out < 48 then
                 if la and math.abs(a - la) > 0.3 then
                     A.moving[id] = t_now
                     world.out[#world.out + 1] = string.pack("<Bs1s1fB", MSG.DOOR_ANGLE, me.chapter, id, a, 0)
@@ -2048,8 +2325,17 @@ end
 
 world.angle_ctrl = function(data)
     local _, chapter, id, a, final = string.unpack("<Bs1s1fB", data)
-    if chapter ~= me.chapter or world.doors[id] == nil then return end
-    if now() - ((world.mine_at or {})[id] or -10) < 1.0 then return end -- ours just now
+    if chapter ~= me.chapter then return end
+    if now() - ((world.mine_at or {})[id] or -10) < 1.5 then return end -- ours just now
+    if world.doors[id] == nil and now() - (world.forced_t or -10) > 1 then
+        world.forced_t = now()
+        refresh_world(now(), true)
+    end
+    if world.doors[id] == nil then
+        world.angle.pending[id] = { chapter = chapter, target = a, t = now(), final = final == 1 }
+        return
+    end
+    world.angle.pending[id] = nil
     world.angle.drive[id] = { target = a, t = now(), final = final == 1 }
     world.stats.doors_applied = world.stats.doors_applied + 1
 end
@@ -2065,10 +2351,14 @@ re.on_application_entry("LateUpdateBehavior", function()
     for id, dv in pairs(A.drive) do
         local d = world.doors[id]
         local ok, cur = pcall(function() return d and d:get_field("_CurrAngle") end)
-        -- let go: our own player moves it, the stream stopped mid-move (3 s), or a door left open there
-        -- for 30 s (a door held open there by the partner standing in it stays open here meanwhile)
+        local ok_busy, busy = pcall(function()
+            return d and (d:call("get_IsActionTypeLock") == true or d:get_field("_IsOperateBlock") == true
+                or d:get_field("_IsExternalControl") == true or d:get_field("_IsFirstTouch") == true)
+        end)
         local quiet = t - dv.t
-        if not ok or type(cur) ~= "number" or quiet > (dv.final and 30 or 3) or t - ((world.mine_at or {})[id] or -10) < 1.0 then
+        local auto_hold = dv.final and math.abs(dv.target) > 10 and (pcall(function() return d:get_field("_IsAutoCloseEnable") == true end) and d:get_field("_IsAutoCloseEnable") == true)
+        local max_hold = auto_hold and 8.0 or (dv.final and 2.5 or 3.0)
+        if not ok or type(cur) ~= "number" or (ok_busy and busy) or quiet > max_hold or t - ((world.mine_at or {})[id] or -10) < 1.5 then
             A.drive[id] = nil
         else
             local step = DOOR_DEG_PER_S * math.max(dt, 1 / 120)
@@ -2077,7 +2367,7 @@ re.on_application_entry("LateUpdateBehavior", function()
             pcall(d.set_field, d, "_TargetAngle", new)
             A.driven_at[id] = t
             A.last[id] = new
-            if dv.final and math.abs(dv.target) < 1 and math.abs(new - dv.target) < 0.5 and quiet > 0.5 then A.drive[id] = nil end
+            if dv.final and math.abs(dv.target) < 2.0 and math.abs(new - dv.target) < 1.0 and quiet > 0.35 then A.drive[id] = nil end
         end
     end
 end)
@@ -2161,8 +2451,22 @@ world_ctrl = function(from, kind, data)
 end
 
 world_late = function(t_now)
+    if ext.npc_doors_late then ext.npc_doors_late(t_now) end
     if not world_shared() then return end
     refresh_world(t_now)
+    if next(world.angle.pending) ~= nil then
+        for id, pv in pairs(world.angle.pending) do
+            if pv.chapter ~= me.chapter or t_now - pv.t > 15 then
+                world.angle.pending[id] = nil
+            elseif world.doors[id] ~= nil then
+                world.angle.pending[id] = nil
+                if t_now - ((world.mine_at or {})[id] or -10) >= 1.5 then
+                    world.angle.drive[id] = { target = pv.target, t = t_now, final = pv.final }
+                    world.stats.doors_applied = world.stats.doors_applied + 1
+                end
+            end
+        end
+    end
     if next(world.pending_taken) ~= nil then
         for id, chapter in pairs(world.pending_taken) do
             if chapter ~= me.chapter then
@@ -2199,9 +2503,115 @@ world_late = function(t_now)
 end
 end
 
+-- Let NPC companions (e.g. cp_E600 in Chap3_10) push open unlocked doors along their nav path when
+-- the game's RoleAction doesn't push a regular GmDoorV3 leaf for them.
+;(function()
+local T_RAD = sdk.typeof("app.CharacterRoleActionDriver")
+local T_NPC_ACT = sdk.typeof("app.NPCActionDriver")
+local T_NAV_SUP = sdk.typeof("app.NavigationSupporter")
+local T_DBL = sdk.typeof("app.GmDoubleDoorV3")
+local T_REQ = "app.GmDoorV3.RequestInfo"
+local M_FORCE = sdk.find_type_definition("app.GmDoorV3"):get_method("addForce(app.GmDoorV3.RequestInfo)")
+local npc_cache = { t = 0, chap = "", list = {}, req = nil, dbl = {} }
 
--- Teleport our player 1 m behind the partner (same chapter only), like walking up to them.
+local function double_door_locked(dgo)
+    local cur = dgo
+    for _ = 1, 3 do
+        if cur == nil then break end
+        local dbl = cur:call("getComponent(System.Type)", T_DBL)
+        if dbl then return dbl:get_field("_IsDoubleDoorLock") == true end
+        local okp, par = pcall(function() return cur:call("get_Transform"):call("get_Parent") end)
+        cur = okp and par and par:call("get_GameObject") or nil
+    end
+    return false
+end
+
+local function refresh_npcs(t_now)
+    if t_now < npc_cache.t and npc_cache.chap == me.chapter then return npc_cache.list end
+    npc_cache.t, npc_cache.chap = t_now + 2.0, me.chapter
+    local out = {}
+    for _, rad in ipairs(world.scene_components(T_RAD)) do
+        local ok, go = pcall(rad.call, rad, "get_GameObject")
+        local nad = ok and go and go:call("getComponent(System.Type)", T_NPC_ACT)
+        local ns = nad and go:call("getComponent(System.Type)", T_NAV_SUP)
+        if ns then out[#out + 1] = { go = go, ns = ns } end
+    end
+    npc_cache.list = out
+    return out
+end
+
+ext.npc_doors_late = function(t_now)
+    if me.go == nil or in_cutscene() then return end
+    local cm = character_manager()
+    local npcs = cm and cm:get_field("<NPCContextList>k__BackingField")
+    local okc, cnt = pcall(function() return npcs and npcs:call("get_Count") end)
+    if not okc or not cnt or cnt == 0 then return end
+    local list = refresh_npcs(t_now)
+    if #list == 0 then return end
+    world.refresh(t_now)
+    if next(world.doors) == nil then return end
+    for _, npc in ipairs(list) do
+        local ok_st, st = pcall(npc.ns.call, npc.ns, "get_State")
+        local ok_dv, dv = pcall(npc.ns.get_field, npc.ns, "<DirectionVector>k__BackingField")
+        local ok_np, np = pcall(function() return npc.go:call("get_Transform"):call("get_Position") end)
+        if ok_st and st == 1 and ok_dv and dv and (dv.x * dv.x + dv.z * dv.z) > 0.04 and ok_np and np then
+            for id, d in pairs(world.doors) do
+                if not (world.angle and world.angle.drive and world.angle.drive[id]) then
+                    local ok_dgo, dgo = pcall(d.call, d, "get_GameObject")
+                    local ok_dp, dp = pcall(function() return dgo and dgo:call("get_Transform"):call("get_Position") end)
+                    if ok_dgo and ok_dp and dp and math.abs(dp.y - np.y) < 1.3 then
+                        local dx, dz = dp.x - np.x, dp.z - np.z
+                        local dsq = dx * dx + dz * dz
+                        if dsq < 2.1 and (dx * dv.x + dz * dv.z) > -0.15 then
+                            local ok_can, can = pcall(function()
+                                if d:call("get_IsActionTypeLock") == true or d:call("app.IGimmickDoor.get_IsLockDoor") == true then return false end
+                                if d:get_field("_IsOperateBlock") == true or d:get_field("_IsExternalControl") == true then return false end
+                                local dd = d:get_field("_GmDoorData")
+                                if dd and (dd:get_field("_IsConstMode") == true or dd:get_field("_IsMotionFollowMode") == true) then return false end
+                                local ang = d:get_field("_CurrAngle")
+                                if type(ang) ~= "number" or math.abs(ang) >= 65 then return false end
+                                return not double_door_locked(dgo)
+                            end)
+                            if ok_can and can then
+                                local ok_q, q = pcall(function() return dgo:call("get_Transform"):call("get_Rotation") end)
+                                if ok_q and q then
+                                    local fz = q * Vector3f.new(0, 0, 1)
+                                    local tx, tz = -fz.z, fz.x
+                                    local sign = (tx * dv.x + tz * dv.z) >= 0 and 1 or -1
+                                    if npc_cache.req == nil then npc_cache.req = sdk.create_instance(T_REQ):add_ref() end
+                                    if npc_cache.req then
+                                        npc_cache.req:set_field("ActionType", 0)
+                                        npc_cache.req:set_field("Force", 4500.0)
+                                        npc_cache.req:set_field("ForceDir", int32(sign))
+                                        pcall(M_FORCE.call, M_FORCE, d, npc_cache.req)
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+end)()
+
+
+-- Teleport our player 1 m behind the host / nearest partner (same chapter preferred), like walking up to them.
 local function partner_to_follow()
+    local owner_id = session.status and session.status.owner or ""
+    local hp = owner_id ~= "" and peers[owner_id]
+    if hp and hp.id ~= LOOPBACK_ID and #hp.snaps > 0 and hp.chapter == me.chapter then return hp end
+    local best, best_d
+    local my = me.go and me.go:call("get_Transform"):call("get_Position")
+    for id, p in pairs(peers) do
+        if id ~= LOOPBACK_ID and #p.snaps > 0 and p.chapter == me.chapter then
+            local d = my and (p.snaps[#p.snaps].pos - my):length() or 0
+            if best == nil or d < best_d then best, best_d = p, d end
+        end
+    end
+    if best then return best end
+    if hp and hp.id ~= LOOPBACK_ID and #hp.snaps > 0 then return hp end
     for id, p in pairs(peers) do
         if id ~= LOOPBACK_ID and #p.snaps > 0 then return p end
     end
@@ -2356,11 +2766,16 @@ local GIMMICK_SKIP_TYPES = {
 }
 local GIMMICK_PER_FRAME = 60
 local T_BOOL, T_INT = 1, 2
-local PERSONAL_DATA = "app.structure.GmFragileSymbolData" -- collectibles: each player breaks their own
+local LOCAL_GIMMICK_STRUCTS = {
+    ["app.structure.GmFragileSymbolData"] = true, -- collectibles: each player breaks their own
+    ["app.Gm99_086Data"] = true, -- Leon's cursed chainsaw pickup/drop state: keep local so it never vanishes/breaks
+}
+local TYPE_GM99_086 = sdk.typeof("app.Gm99_086")
 local T_BASE_DATA = "app.structure.GmBaseData"
 local FINISHERS = { { sdk.typeof("app.GmSafe"), "forceOpen" }, { sdk.typeof("app.GmContainer"), "forceOpen" } }
 
 gim = {
+    double_door_type = sdk.typeof("app.GmDoubleDoorV3"),
     -- settings store() leaves out of its copy (there they read 0 / false): never sent, never written.
     -- Sent, they set the partner's lock to "0 keys needed" and their switches and motions to 0 positions.
     unsaved = {
@@ -2368,6 +2783,10 @@ gim = {
         ["app.structure.GmMotionData._IndexCount"] = true,
         ["app.structure.GmSwitchData._IndexCount"] = true,
         ["app.structure.GmDoorData._IsDoubleDoorClose"] = true,
+        ["app.structure.GmDoorData._ActionRate"] = true,
+        ["app.structure.GmDoorData._TargetRate"] = true,
+        ["app.structure.GmDoorData._IsWarp"] = true,
+        ["app.structure.GmDoorData._IsAutoClose"] = true,
         -- an event's hold on a door (it follows the event's motion and can't be pushed): each game's own
         -- event sets it and lets go of it. Sent, a guest's opening event held the host's doors for good
         ["app.structure.GmDoorData._IsConstMode"] = true,
@@ -2523,7 +2942,7 @@ local function gimmick_scan(t_now)
                 -- restore the partner's; that is not a change of ours, so it isn't sent back
                 local echo = t_now - (gim.applied_at[id] or -10) < 3
                 local personal = false
-                for _, e in ipairs(entries) do if e[1] == PERSONAL_DATA then personal = true break end end
+                for _, e in ipairs(entries) do if LOCAL_GIMMICK_STRUCTS[e[1]] then personal = true break end end
                 if old ~= nil and old ~= sig and not echo and not personal and #entries > 0 and t_now - (gim.sent_at[id] or -10) > 0.5 and #gim.out < 64 then
                     gim.sent_at[id] = t_now
                     gim.out[#gim.out + 1] = pack_gimmick(id, entries, false)
@@ -2553,10 +2972,12 @@ local function apply_gimmick(data, guest)
         -- true here: locks shut again, doors held, puzzles done)
         if tag == T_BOOL then want[tname][fname] = v ~= 0 else want[tname][fname] = v end
     end
-    if want[PERSONAL_DATA] then return end
+    for k in pairs(LOCAL_GIMMICK_STRUCTS) do if want[k] then return end end
     gimmick_contexts(now())
     local gc = gim.by_id[id]
-    if gc == nil or (world.doors[id] and not full) then return end
+    if gc == nil then return end
+    local is_door_ctx = world.doors[id] ~= nil or want["app.structure.GmDoorData"] ~= nil
+        or want["app.structure.GmDoubleDoorData"] ~= nil or want["app.structure.GmSlideDoorData"] ~= nil
     local sdc = gc:call("get_SDC")
     local list = sdc and sdc:get_field("_Structures")
     local count = list and list:call("get_Count") or 0
@@ -2586,18 +3007,23 @@ local function apply_gimmick(data, guest)
     for i = 0, count - 1 do
         local x = list:call("get_Item", i)
         local xt = x and x:get_type_definition():get_full_name()
-        local w = xt and want[xt]
+        local w = xt and xt ~= "app.structure.GmDoorData" and want[xt]
         if w then
             local dirty = false
+            local want_done = want[T_BASE_DATA] and want[T_BASE_DATA]._IsDone == true
             for fname, v in pairs(w) do
                 local ok, cur = pcall(x.get_field, x, fname)
-                local undo = guest and GIMMICK_NO_UNDO[fname]
+                local undo = (guest or not full) and GIMMICK_NO_UNDO[fname]
                 if undo and ok then
                     local a, b = cur == true and 1 or tonumber(cur) or 0, v == true and 1 or tonumber(v) or 0
                     if (undo == "up" and b > a) or (undo == "down" and b < a) then
                         gim.stats.kept = (gim.stats.kept or 0) + 1
                         ok = false
                     end
+                end
+                if ok and is_door_ctx and (fname == "_IsOperable" or fname == "_IsInteractable")
+                    and cur == true and v == false and not want_done then
+                    ok = false
                 end
                 if ok and cur ~= v and not gim.unsaved[xt .. "." .. fname] then
                     x:set_field(fname, v)
@@ -2611,11 +3037,22 @@ local function apply_gimmick(data, guest)
         end
     end
     gim.applying = false
+    local body = gc:call("get_BodyGameObject")
     if changed then
         gim.applied_at[id] = now()
         gim.stats.applied = gim.stats.applied + 1
+        local cur_go = body
+        for _ = 1, 3 do
+            if cur_go == nil then break end
+            local dbl = cur_go:call("getComponent(System.Type)", gim.double_door_type)
+            if dbl then
+                pcall(dbl.call, dbl, "updateDoubleDoorState")
+                break
+            end
+            local okp, par = pcall(function() return cur_go:call("get_Transform"):call("get_Parent") end)
+            cur_go = okp and par and par:call("get_GameObject") or nil
+        end
     end
-    local body = gc:call("get_BodyGameObject")
     for _, cu in ipairs(gim.catch_up) do
         local v = want[cu[2]] and want[cu[2]][cu[3]]
         local comp = v and v ~= 0 and (cu[6] == nil or v >= cu[6]) and body and body:call("getComponent(System.Type)", cu[1])
@@ -2762,7 +3199,8 @@ local function trigger_index(t_now, force)
     -- interactions that move only the gimmick (its body and the parts right under it)
     for _, gc in ipairs(gimmick_contexts(t_now)) do
         local okb, body = pcall(gc.call, gc, "get_BodyGameObject")
-        local oki, want = pcall(function() return body and gim.interaction_names(body) end)
+        local okc, is_saw = pcall(function() return body and TYPE_GM99_086 and body:call("getComponent(System.Type)", TYPE_GM99_086) ~= nil end)
+        local oki, want = pcall(function() return body and not (okc and is_saw) and gim.interaction_names(body) end)
         local id = okb and oki and want and context_id(gc)
         if id then
             local function is_wanted(n) return want[n] == true end
@@ -2866,24 +3304,30 @@ local function apply_trigger(data)
     if e.interaction then gim.stats.interact_applied = (gim.stats.interact_applied or 0) + 1 end
 end
 
--- the lobby owner sends every gimmick once when a partner shows up in the same chapter
+-- the lobby owner sends every gimmick once to each partner who shows up in the same chapter
 local function gimmick_full_sync(t_now, peer_id)
-    if gim.full_done_for ~= peer_id then
-        gim.full_done_for = peer_id
-        gim.full_pending = {}
-        for _, gc in ipairs(gimmick_contexts(t_now)) do gim.full_pending[#gim.full_pending + 1] = gc end
-        say("sending %d gimmick states to your partner", #gim.full_pending)
+    gim.full_synced = gim.full_synced or {}
+    gim.full_queues = gim.full_queues or {}
+    if peer_id and not gim.full_synced[peer_id] then
+        gim.full_synced[peer_id] = true
+        local q = {}
+        for _, gc in ipairs(gimmick_contexts(t_now)) do q[#q + 1] = gc end
+        gim.full_queues[#gim.full_queues + 1] = { pid = peer_id, list = q }
+        say("sending %d gimmick states to your partner", #q)
     end
-    local pending = gim.full_pending
-    if pending == nil or #pending == 0 then return end
+    local job = gim.full_queues[1]
+    if job == nil then return end
     for _ = 1, 20 do
-        local gc = table.remove(pending)
-        if gc == nil then break end
+        local gc = table.remove(job.list)
+        if gc == nil then
+            table.remove(gim.full_queues, 1)
+            break
+        end
         local id = context_id(gc)
         local ok, entries, sig = pcall(gimmick_state, gc)
         if id and ok and #entries > 0 then
             gim.sig[id] = sig
-            send_ctrl(pack_gimmick(id, entries, true), peer_id)
+            send_ctrl(pack_gimmick(id, entries, true), job.pid)
             gim.stats.sent = gim.stats.sent + 1
         end
     end
@@ -2952,18 +3396,23 @@ gimmick_reset = function()
     gim.caught = {}
     gim.queue, gim.triggers, gim.trig_sent = {}, { by_addr = {}, by_key = {}, t = 0, chapter = "", forced = 0 }, {}
     gim.ids, gim.by_id = {}, {}
-    gim.full_pending, gim.full_done_for, gim.flags_sent = nil, nil, { -1, -1 }
+    gim.full_pending, gim.full_done_for, gim.full_synced, gim.full_queues, gim.flags_sent = nil, nil, {}, {}, { -1, -1 }
 end
 
 gimmicks_late = function(t_now)
     if not world_shared() or not cfg.gimmick_sync then return end
     gimmick_scan(t_now)
     local st_net = session.status
-    local partner = partner_to_follow and partner_to_follow()
-    if partner and partner.id ~= LOOPBACK_ID and partner.chapter == me.chapter
-        and (gim.full_done_for == partner.id or ext.may_full_sync(st_net, partner.id)) then
-        gimmick_full_sync(t_now, partner.id)
+    gim.full_synced = gim.full_synced or {}
+    local queued_one = false
+    for pid, p in pairs(peers) do
+        if pid ~= LOOPBACK_ID and p.chapter == me.chapter and #p.snaps > 0
+            and not gim.full_synced[pid] and ext.may_full_sync(st_net, pid) then
+            gimmick_full_sync(t_now, pid)
+            queued_one = true
+        end
     end
+    if not queued_one then gimmick_full_sync(t_now, nil) end
     if #gim.out > 0 then
         local out = gim.out
         gim.out = {}
@@ -3407,49 +3856,53 @@ story_ctrl = function(from, kind, data)
 end
 
 story_reset = function()
-    story.expect, story.out, story.full_done_for, story.wait, story.again = {}, {}, nil, {}, nil
+    story.expect, story.out, story.full_done_for, story.full_synced, story.wait, story.again, story.agains = {}, {}, nil, {}, {}, nil, {}
 end
 
 story_late = function(t_now)
     if not world_shared() and not _G.re9coop_test_host then return end
     local st_net = session.status
     -- the lobby owner sends every flow that has moved, once per partner per chapter
-    local partner = partner_to_follow and partner_to_follow()
-    if cfg.story_sync and partner and partner.id ~= LOOPBACK_ID and partner.chapter == me.chapter
-        and story.full_done_for ~= partner.id and ext.may_full_sync(st_net, partner.id) then
-        story.full_done_for = partner.id
-        local n = 0
-        for hash, value in pairs(progress_list()) do
-            if value ~= 0 then
-                send_ctrl(string.pack("<Bs1I4i4", MSG.STORY_FWD, me.chapter, hash, value), partner.id)
-                n = n + 1
+    story.full_synced = story.full_synced or {}
+    story.agains = story.agains or {}
+    if cfg.story_sync then
+        for pid, p in pairs(peers) do
+            if pid ~= LOOPBACK_ID and p.chapter == me.chapter and #p.snaps > 0
+                and not story.full_synced[pid] and ext.may_full_sync(st_net, pid) then
+                story.full_synced[pid] = true
+                local n = 0
+                for hash, value in pairs(progress_list()) do
+                    if value ~= 0 then
+                        send_ctrl(string.pack("<Bs1I4i4", MSG.STORY_FWD, me.chapter, hash, value), pid)
+                        n = n + 1
+                    end
+                end
+                say("sent %d story steps to %s", n, p.name or "partner")
+                story.stats.sent = story.stats.sent + n
+                story.agains[pid] = { t_now + 15, t_now + 45 }
+                if ext.send_pickups then
+                    local np = ext.send_pickups(pid)
+                    if np > 0 then say("sent %d pickups made here to %s", np, p.name or "partner") end
+                end
             end
         end
-        say("sent %d story steps to your partner", n)
-        story.stats.sent = story.stats.sent + n
-        -- again 15 s and 45 s later: the partner's own chapter load and opening scene can still move a
-        -- flow after the first catch-up came in (one stayed at 50 here at 100, not through
-        -- setProgressiveNumber, so nothing was sent); still only on, never back
-        story.again = { pid = partner.id, at = { t_now + 15, t_now + 45 } }
-        if ext.send_pickups then
-            local np = ext.send_pickups(partner.id)
-            if np > 0 then say("sent %d pickups made here to your partner", np) end
-        end
-    end
-    local again = story.again
-    if again and partner and partner.id == again.pid and partner.chapter == me.chapter and t_now >= again.at[1] then
-        table.remove(again.at, 1)
-        if #again.at == 0 then story.again = nil end
-        local n = 0
-        for hash, value in pairs(progress_list()) do
-            if value ~= 0 then
-                send_ctrl(string.pack("<Bs1I4i4", MSG.STORY_FWD, me.chapter, hash, value), partner.id)
-                n = n + 1
+        for pid, times in pairs(story.agains) do
+            local p = peers[pid]
+            if p == nil or p.chapter ~= me.chapter then
+                story.agains[pid] = nil
+            elseif times[1] and t_now >= times[1] then
+                table.remove(times, 1)
+                if #times == 0 then story.agains[pid] = nil end
+                local n = 0
+                for hash, value in pairs(progress_list()) do
+                    if value ~= 0 then
+                        send_ctrl(string.pack("<Bs1I4i4", MSG.STORY_FWD, me.chapter, hash, value), pid)
+                        n = n + 1
+                    end
+                end
+                story.stats.sent = story.stats.sent + n
             end
         end
-        story.stats.sent = story.stats.sent + n
-    elseif again and (partner == nil or partner.id ~= again.pid) then
-        story.again = nil
     end
     if #story.wait > 0 and (ext.settled == nil or ext.settled()) then
         local wait = story.wait
@@ -3846,16 +4299,18 @@ box.late = function(t_now)
             end
         end
     end
-    -- the lobby owner sends its boxes once to a partner who joins
+    -- the lobby owner sends its boxes once to each partner who joins
     local st_net = session.status
-    local partner = partner_to_follow and partner_to_follow()
-    if partner and partner.id ~= LOOPBACK_ID and box.full_done_for ~= partner.id and ext.may_full_sync(st_net, partner.id) then
-        box.full_done_for = partner.id
-        for key, inv in pairs(invs) do
-            local entries = {}
-            for _, x in ipairs((read_box(inv))) do entries[#entries + 1] = x.e end
-            send_ctrl(pack_box(key, FLAG_JOIN, entries), partner.id)
-            box.stats.sent = box.stats.sent + 1
+    box.full_synced = box.full_synced or {}
+    for pid, p in pairs(peers) do
+        if pid ~= LOOPBACK_ID and #p.snaps > 0 and not box.full_synced[pid] and ext.may_full_sync(st_net, pid) then
+            box.full_synced[pid] = true
+            for key, inv in pairs(invs) do
+                local entries = {}
+                for _, x in ipairs((read_box(inv))) do entries[#entries + 1] = x.e end
+                send_ctrl(pack_box(key, FLAG_JOIN, entries), pid)
+                box.stats.sent = box.stats.sent + 1
+            end
         end
     end
 end
@@ -3936,11 +4391,19 @@ ext.recipes_late = function(t_now)
     local _, set = recipe_set()
     if set == nil then return end
     local n = set:call("get_Count")
-    local partner = partner_to_follow and partner_to_follow()
-    local pid = partner and partner.id
-    if n == recipes.n and pid == recipes.peer then return end
-    recipes.n, recipes.peer = n, pid
-    if n == 0 or pid == nil then return end
+    recipes.synced = recipes.synced or {}
+    local need = (n ~= recipes.n)
+    if not need then
+        for pid, p in pairs(peers) do
+            if pid ~= LOOPBACK_ID and #p.snaps > 0 and not recipes.synced[pid] then need = true break end
+        end
+    end
+    if not need then return end
+    recipes.n = n
+    if n == 0 then return end
+    for pid, p in pairs(peers) do
+        if pid ~= LOOPBACK_ID and #p.snaps > 0 then recipes.synced[pid] = true end
+    end
     local t = { "" }
     local count = 0
     for _, name in ipairs(recipe_names(set)) do
@@ -4127,11 +4590,18 @@ end
 -- first join. (A rejoining guest got nothing: the owner still had them down as synced.)
 ext.on_peer_left = function(id)
     if gim.full_done_for == id then gim.full_done_for = nil end
+    if gim.full_synced then gim.full_synced[id] = nil end
     if story.full_done_for == id then story.full_done_for = nil end
+    if story.full_synced then story.full_synced[id] = nil end
+    if story.agains then story.agains[id] = nil end
     if box.full_done_for == id then box.full_done_for = nil end
+    if box.full_synced then box.full_synced[id] = nil end
+    if ext.recipes and ext.recipes.synced then ext.recipes.synced[id] = nil end
     if ext.recipes and ext.recipes.peer == id then ext.recipes.peer = nil end
     if sync.resync_to == id then sync.resync_to = nil end
-    if foes.dead_sent_for == id then foes.dead_sent_for = nil end
+    if foes.dead_sent_peers then foes.dead_sent_peers[id] = nil end
+    if foes.presence then foes.presence[id] = nil end
+    if foes.skel_sent then foes.skel_sent[id] = nil end
     sync.pickups_sent = sync.pickups_sent or {}
     sync.pickups_sent[id] = nil
 end
@@ -4174,15 +4644,18 @@ ext.loaded_ctrl = function(from, _, data)
     if now() - (me.loaded_at or -100) < 10 then return end -- we've just loaded too
     sync.resync_to = from
     sync.stats.resyncs = sync.stats.resyncs + 1
-    gim.full_done_for, story.full_done_for, box.full_done_for = nil, nil, nil
-    if ext.recipes then ext.recipes.peer = nil end
+    if gim.full_synced then gim.full_synced[from] = nil end
+    if story.full_synced then story.full_synced[from] = nil end
+    if story.agains then story.agains[from] = nil end
+    if box.full_synced then box.full_synced[from] = nil end
+    if ext.recipes and ext.recipes.synced then ext.recipes.synced[from] = nil end
     send_ctrl(string.pack("<Bs1B", MSG.LOADED, me.chapter, STAYED), from)
     if sync.pickups_sent then sync.pickups_sent[from] = nil end
     local n = ext.send_pickups(from)
     say("your partner is back at a checkpoint: sending them this chapter as it is here (%d pickups)", n)
 end
 
--- tell the partner once our game has loaded (up to 10 s, until they're there)
+-- tell the partners once our game has loaded (up to 10 s, until someone is there)
 ext.sync_late = function(t_now)
     if me.announce_load == nil or me.go == nil then return end
     if t_now > me.announce_load then
@@ -4192,7 +4665,7 @@ ext.sync_late = function(t_now)
     local p = partner_to_follow and partner_to_follow()
     if not world_shared() or p == nil or p.id == LOOPBACK_ID then return end
     me.announce_load = nil
-    send_ctrl(string.pack("<Bs1B", MSG.LOADED, me.chapter, 0), p.id)
+    send_ctrl(string.pack("<Bs1B", MSG.LOADED, me.chapter, 0))
 end
 end
 
@@ -4430,6 +4903,15 @@ end
 -- the stocks in our character's hands: { {inv, key, item, count, name}, ... }
 give.items = function()
     local user = ({ cp_A100 = "User00", cp_A000 = "User01" })[me.kind]
+    if me.go then
+        local ok_u, eq_u = pcall(function()
+            local eq = me.go:call("getComponent(System.Type)", sdk.typeof("app.PlayerEquipment"))
+            local inv = eq and eq:get_field("_Inventory")
+            local k = inv and inv:get_field("_InventoryKey")
+            return k and k:get_field("_User"):call("ToString")
+        end)
+        if ok_u and type(eq_u) == "string" and eq_u ~= "" then user = eq_u end
+    end
     local m = sdk.get_managed_singleton("app.InventoryManager")
     local d = m and m:get_field("_Inventories")
     local n = d and d:get_field("_count") or 0
@@ -4485,6 +4967,155 @@ give.drop = function(e)
         say("dropped %s x%d for your partner", e.name, e.count)
     end)
 end
+
+give.drop_item_by_id = function(id_str)
+    if id_str == nil or id_str == "" then return false end
+    local ok, items = pcall(give.items)
+    if not ok then return false end
+    for _, e in ipairs(items) do
+        if e.item == id_str and (e.count or 0) > 0 then
+            give.drop(e)
+            return true
+        end
+    end
+    return false
+end
+
+-- In-game inventory context menu integration ("Give to partner" right inside app.UI2200GuiContextMenu)
+;(function()
+    local CMD_GIVE = 15 -- Sell (unused in normal in-game inventory board)
+    local T_CM = sdk.find_type_definition("app.UI2200GuiContextMenu")
+    if not T_CM then return end
+    local ctx_menu, ctx_item, pending_menu = nil, nil, nil
+
+    local m_open = T_CM:get_method("open(app.UI2200GuiContextMenu.OpenParam)")
+    if m_open then
+        sdk.hook(m_open, function(args)
+            ctx_menu, ctx_item = nil, nil
+            local has_peer = next(peers) ~= nil or (session and session.status and session.status.state == "in_lobby")
+            if not has_peer then return end
+            local self = sdk.to_managed_object(args[2])
+            local param = sdk.to_managed_object(args[3])
+            if not (self and param) then return end
+            local okm, mode = pcall(param.call, param, "get_mode")
+            if not okm or mode ~= 0 then return end
+            local oki, item_id = pcall(param.call, param, "get_ItemId")
+            local id_str = oki and item_id and item_id:call("ToString")
+            if not id_str then return end
+            local _, kind = item_info(id_str)
+            if not GIVE_KINDS[kind] then return end
+            local okc, list_obj = pcall(param.call, param, "get_CommandTypeList")
+            local cur = okc and list_obj and elements(list_obj) or nil
+            if not cur then return end
+            for _, c in ipairs(cur) do
+                if pcall(c.call, c, "get_CommandType") and c:call("get_CommandType") == CMD_GIVE then
+                    ctx_menu, ctx_item = self, id_str
+                    return
+                end
+            end
+            local new_arr = sdk.create_managed_array("app.GuiInventoryContextMenuCommand", #cur + 1):add_ref()
+            for i, c in ipairs(cur) do new_arr[i - 1] = c end
+            local cmd = sdk.create_instance("app.GuiInventoryContextMenuCommand"):add_ref()
+            cmd:call("set_CommandType", CMD_GIVE)
+            cmd:call("set_CanExecute", true)
+            new_arr[#cur] = cmd
+            param:call("set_CommandTypeList", new_arr)
+            ctx_menu, ctx_item = self, id_str
+        end, nil)
+    end
+
+    local m_setup = T_CM:get_method("setupCommandListGui(app.GuiInventoryContextMenuCommand[], System.Int32, System.Int32, System.Int32)")
+    if m_setup then
+        sdk.hook(m_setup, function(args)
+            pending_menu = sdk.to_managed_object(args[2])
+        end, function(retval)
+            local m = pending_menu
+            pending_menu = nil
+            if m and ctx_item then
+                pcall(function()
+                    local cmds = m:get_field("_CurrentCommandTypeList")
+                    local guis = m:get_field("_CommandItemGui")
+                    if cmds and guis then
+                        local c_arr, g_arr = cmds:get_elements(), guis:get_elements()
+                        for i, c in ipairs(c_arr) do
+                            if c:call("get_CommandType") == CMD_GIVE and g_arr[i] then
+                                g_arr[i]:call("setVisible", true)
+                                g_arr[i]:call("setStateDefault")
+                                g_arr[i]:call("setName(System.String)", "Give to partner")
+                                break
+                            end
+                        end
+                    end
+                end)
+            end
+            return retval
+        end)
+    end
+
+    local force_decidable = false
+    local m_isdec = T_CM:get_method("isCommandDecidable(System.UInt32)")
+    if m_isdec then
+        sdk.hook(m_isdec, function(args)
+            force_decidable = false
+            local self = sdk.to_managed_object(args[2])
+            if not (self and ctx_item) then return end
+            local idx = sdk.to_int64(args[3]) & 0xFFFFFFFF
+            local cmds = self:get_field("_CurrentCommandTypeList")
+            local arr = cmds and cmds:get_elements()
+            local c = arr and arr[idx + 1]
+            if c and c:call("get_CommandType") == CMD_GIVE then force_decidable = true end
+        end, function(retval)
+            if force_decidable then force_decidable = false return sdk.to_ptr(1) end
+            return retval
+        end)
+    end
+
+    local function on_decide_pre(args)
+        local self = sdk.to_managed_object(args[2])
+        if not (self and ctx_item) then return end
+        local idx = nil
+        local param = args[3] and sdk.to_managed_object(args[3])
+        if param then
+            local ok, v = pcall(param.call, param, "get_selectIndex")
+            if ok and v ~= nil then
+                idx = v
+            else
+                local ok2, v2 = pcall(param.get_field, param, "<selectIndex>k__BackingField")
+                if ok2 and v2 ~= nil then idx = v2 end
+            end
+        end
+        if idx == nil then
+            local slh = self:get_field("_GuiSimpleListHelper")
+            local ok, v = pcall(slh.call, slh, "get_SelectItemIndex")
+            if ok then idx = v end
+        end
+        if idx == nil then return end
+        local cmds = self:get_field("_CurrentCommandTypeList")
+        local arr = cmds and cmds:get_elements()
+        local c = arr and arr[idx + 1]
+        if c and c:call("get_CommandType") == CMD_GIVE then
+            local item_id = ctx_item
+            ctx_menu, ctx_item = nil, nil
+            give.drop_item_by_id(item_id)
+            pcall(self.call, self, "close")
+            return sdk.PreHookResult.SKIP_ORIGINAL
+        end
+    end
+    for _, sig in ipairs({
+        "<setupSimpleListHelper>b__67_0(app.GuiSimpleListHelper.OnDecidedParam)",
+        "onCommandDecided(app.GuiSimpleListHelper.OnDecidedParam)",
+    }) do
+        local md = T_CM:get_method(sig)
+        if md then sdk.hook(md, on_decide_pre, nil) end
+    end
+
+    local m_close = T_CM:get_method("close")
+    if m_close then
+        sdk.hook(m_close, function()
+            ctx_menu, ctx_item = nil, nil
+        end, nil)
+    end
+end)()
 
 local function take_drop(item, x, y, z)
     local at = Vector3f.new(x, y, z)
@@ -5001,7 +5632,7 @@ local function world_blob()
     return json.dump_string(ext.worldx.encode(roots))
 end
 
--- send our world to `to` (compressed, paced so Steam's P2P session isn't flooded)
+-- send our world to `to` (compressed, queued per recipient so 4-player joins never overwrite each other)
 local function send_world(to)
     ext.later(function()
         local ok, raw = pcall(world_blob)
@@ -5011,7 +5642,11 @@ local function send_world(to)
         fresh.world_tag = (fresh.world_tag % 60000) + 1
         local chunks = {}
         for i = 1, #blob, WORLD_CHUNK do chunks[#chunks + 1] = blob:sub(i, i + WORLD_CHUNK - 1) end
-        fresh.out = { to = to, tag = fresh.world_tag, chunks = chunks, next = 1, size = #blob, raw_size = #raw, t0 = now(), next_t = 0 }
+        fresh.outs = fresh.outs or {}
+        for i = #fresh.outs, 1, -1 do
+            if fresh.outs[i].to == to then table.remove(fresh.outs, i) end
+        end
+        fresh.outs[#fresh.outs + 1] = { to = to, tag = fresh.world_tag, chunks = chunks, next = 1, size = #blob, raw_size = #raw, t0 = now(), next_t = 0 }
         say("packing world for partner: %d KB -> %d KB (%d pieces)", #raw // 1024, #blob // 1024, #chunks)
     end)
 end
@@ -5026,34 +5661,41 @@ local function peer_conn_state(id)
 end
 
 local function pump_world()
-    local o = fresh.out
-    if o == nil or net == nil then return end
+    local outs = fresh.outs
+    if outs == nil or #outs == 0 or net == nil then return end
     local t = now()
-    if t < (o.next_t or 0) then return end
-    local cs = peer_conn_state(o.to)
-    if (cs == 1 or cs == 2) and t - (o.t0 or t) < 15 then return end -- wait for P2P handshake before sending
-    local c = o.chunks[o.next]
-    if c == nil then
-        fresh.out = nil
-        say("sent your world to your partner (%d KB, %d pieces%s)", o.size // 1024, #o.chunks,
-            (o.waits or 0) > 0 and string.format("; Steam's queue was full %d times", o.waits) or "")
-        return
+    for i = #outs, 1, -1 do
+        local o = outs[i]
+        if t >= (o.next_t or 0) then
+            local cs = peer_conn_state(o.to)
+            if not ((cs == 1 or cs == 2) and t - (o.t0 or t) < 15) then
+                local c = o.chunks[o.next]
+                if c == nil then
+                    table.remove(outs, i)
+                    say("sent your world to your partner (%d KB, %d pieces%s)", o.size // 1024, #o.chunks,
+                        (o.waits or 0) > 0 and string.format("; Steam's queue was full %d times", o.waits) or "")
+                else
+                    local n = net.send(string.pack("<BI2I2I2s4", MSG.WORLD, o.tag, o.next, #o.chunks, c), true, CH_CTRL, o.to)
+                    if (n or 0) <= 0 then o.waits = (o.waits or 0) + 1 o.next_t = t + 0.05
+                    else o.next = o.next + 1 o.next_t = t + 0.03 end
+                end
+            end
+        end
     end
-    local n = net.send(string.pack("<BI2I2I2s4", MSG.WORLD, o.tag, o.next, #o.chunks, c), true, CH_CTRL, o.to)
-    if (n or 0) <= 0 then o.waits = (o.waits or 0) + 1 o.next_t = t + 0.05 return end
-    o.next = o.next + 1
-    o.next_t = t + 0.03
 end
 
--- does this game have a save to load ("Continue")?
+-- does this game have a real game/auto save to load ("Continue")? (ignoring System settings slots)
+local T_SAVE_CAT = sdk.find_type_definition("app.SaveSlotCategory")
 local function has_own_save()
     local ssm = sdk.get_managed_singleton("app.SaveServiceManager")
-    local d = ssm and ssm:get_field("_SaveSlotInfoDict")
-    local n = d and d:get_field("_count") or 0
-    for i, e in ipairs(elements(d and d:get_field("_entries")) or {}) do
-        if i > n then break end
-        local k = (e:get_field("hashCode") or -1) >= 0 and e:get_field("key")
-        if k and (k:get_field("_SlotId") or -1) >= 0 then return true end
+    if ssm == nil then return false end
+    for _, cname in ipairs({ "Auto", "Game" }) do
+        local cat = T_SAVE_CAT and T_SAVE_CAT:get_field(cname)
+        local cv = cat and pcall(cat.get_data, cat, nil) and cat:get_data(nil)
+        if cv then
+            local ok, used = pcall(ssm.call, ssm, "isUsedSaveSlotFromAll(app.SaveSlotCategory)", cv)
+            if ok and used == true then return true end
+        end
     end
     return false
 end
@@ -5100,6 +5742,7 @@ end
 
 -- at the main menu: "Continue" with the host's world in place of ours (GUI update)
 local function start_world_load()
+    if ext.lobby_close then ext.lobby_close(true) end
     local tfc = title_controller()
     if tfc == nil or fresh.world == nil then return false end
     hook_restores()
@@ -5109,12 +5752,36 @@ local function start_world_load()
     return true
 end
 
-title_controller = function()
+title_controller = function(any_phase)
     local sm = sdk.get_native_singleton("via.SceneManager")
     local scene = sm and sdk.call_native_func(sm, sdk.find_type_definition("via.SceneManager"), "get_CurrentScene")
     local list = scene and scene:call("findComponents(System.Type)", T_TITLE)
     local all = elements(list)
-    return all and all[1] or nil
+    local tfc = all and all[1] or nil
+    if tfc == nil then return nil end
+    if not any_phase then
+        local ok, ph = pcall(tfc.get_field, tfc, "_CurrPhase")
+        if ok and ph ~= nil and ph ~= 7 then return nil end -- 7 = UpdateTitleMenu (menu ready)
+    end
+    return tfc
+end
+ext._has_own_save = has_own_save
+ext.has_own_save = has_own_save
+ext.title_controller = title_controller
+
+ext.fresh_return_to_title = function()
+    if me.go == nil then return false end
+    fresh.phase, fresh.asked_again, fresh.hold_logged, fresh.wait_menu_logged = nil, nil, nil, nil
+    ext.later(function()
+        local u = sdk.create_instance("app.GuiPauseMenuController.Unit", true)
+        if u then
+            u:add_ref()
+            pcall(u.call, u, ".ctor")
+            pcall(u.call, u, "returnToTitle")
+        end
+    end)
+    say("returning to the main menu to join the host fresh...")
+    return true
 end
 
 local function guest_session()
@@ -5184,30 +5851,37 @@ end
 
 -- make our hands hold exactly that (inside the game's GUI update)
 local function apply_kit(kit)
+    if ext.lift_item_bans then pcall(ext.lift_item_bans) end
     local invs = hand_inventories()
     local n = 0
     for user, u in pairs(kit) do
         local inv = invs[user]
         if inv then
-            if u.level then pcall(inv.call, inv, "setLevel", u.level) end
-            local money = inv:call("get_Moneys") or 0
-            if u.money and u.money ~= money then pcall(inv.call, inv, "mergeMoneys", u.money - money) end
-            for _, x in ipairs(box.read_box(inv)) do box.remove_panel(inv, x.key) end
-            for _, e in ipairs(u.panels or {}) do
-                if box.add_entry(inv, e) then n = n + 1 else say("couldn't put %s in your hands", e:match("^[^|]*")) end
-            end
-            local at = {}
-            for _, st in ipairs(elements(inv:call("getPanelStates")) or {}) do
-                local pos = position_of(st)
-                if pos then at[pos] = st:call("get_Key") end
-            end
-            for _, s in ipairs(EQUIP) do
-                local pos = (u.equip or {})[s]
-                if pos and at[pos] then pcall(inv.call, inv, "setEquip", at[pos], static_of(T_EQUIP, s))
-                elseif not pos then pcall(inv.call, inv, "resetEquip", static_of(T_EQUIP, s)) end
-            end
-            for s, pos in pairs(u.shortcuts or {}) do
-                if at[pos] then pcall(inv.call, inv, "setShortcut", at[pos], static_of(T_SHORTCUT, s), false) end
+            local panels = u.panels or {}
+            local cur_boxes = box.read_box(inv)
+            if #panels == 0 and #cur_boxes > 0 then
+                -- Don't let an earlier snapshot of an uninitialized character (e.g. User01 before Leon's Chap3_01 switch) wipe an initialized inventory
+            else
+                if u.level then pcall(inv.call, inv, "setLevel", u.level) end
+                local money = inv:call("get_Moneys") or 0
+                if u.money and u.money ~= money then pcall(inv.call, inv, "mergeMoneys", u.money - money) end
+                for _, x in ipairs(cur_boxes) do box.remove_panel(inv, x.key) end
+                for _, e in ipairs(panels) do
+                    if box.add_entry(inv, e) then n = n + 1 else say("couldn't put %s in your hands", e:match("^[^|]*")) end
+                end
+                local at = {}
+                for _, st in ipairs(elements(inv:call("getPanelStates")) or {}) do
+                    local pos = position_of(st)
+                    if pos then at[pos] = st:call("get_Key") end
+                end
+                for _, s in ipairs(EQUIP) do
+                    local pos = (u.equip or {})[s]
+                    if pos and at[pos] then pcall(inv.call, inv, "setEquip", at[pos], static_of(T_EQUIP, s))
+                    elseif not pos then pcall(inv.call, inv, "resetEquip", static_of(T_EQUIP, s)) end
+                end
+                for s, pos in pairs(u.shortcuts or {}) do
+                    if at[pos] then pcall(inv.call, inv, "setShortcut", at[pos], static_of(T_SHORTCUT, s), false) end
+                end
             end
         end
     end
@@ -5243,6 +5917,7 @@ end
 
 -- at the main menu: a new game, right in the host's chapter, on the host's difficulty (GUI update)
 local function start_new_game(chapter, difficulty)
+    if ext.lobby_close then ext.lobby_close(true) end
     local tfc = title_controller()
     local mg = sdk.get_managed_singleton("app.MainGameFlowManager")
     if tfc == nil or mg == nil then return false end
@@ -5318,9 +5993,17 @@ do
             local last = 2 + m:get_num_params() -- the request's arguments
             sdk.hook(m, function(args)
                 skipped = false
-                if not fresh.active then return end
+                local block, reason = fresh.active, nil
+                if not block and ext.should_block_game_save then
+                    block, reason = ext.should_block_game_save()
+                end
+                if not block then return end
                 if by_category and (sdk.to_int64(args[3]) & 0xFFFFFFFF) == CAT_SYSTEM then return end
                 skipped = true
+                if reason == "swapped" and now() >= (fresh.swap_warn_t or 0) then
+                    fresh.swap_warn_t = now() + 4
+                    say("save skipped while playing a non-story character: restore story character to save")
+                end
                 finish_later(args[last])
                 return sdk.PreHookResult.SKIP_ORIGINAL
             end, post)
@@ -5521,9 +6204,20 @@ ext.fresh_late = function(t_now)
         end)
         say("the host's world didn't come: starting in its chapter instead")
     end
-    if fresh.phase == "loading_world" and me.go == nil and t_now - fresh.t > 120 then
-        fresh.active, fresh.phase, fresh.world_on = false, nil, false
-        say("the host's world didn't load: trying again")
+    local on_title_now = title_controller() ~= nil
+    if fresh.phase == "loading_world" and me.go == nil and ((on_title_now and t_now - fresh.t > 35) or (t_now - fresh.t > 150)) then
+        fresh.world_on = false
+        if fresh.play and on_title_now then
+            local play = fresh.play
+            fresh.phase, fresh.t, fresh.via, fresh.active = "starting", t_now, "newgame", true
+            ext.later(function()
+                if start_new_game(play[1], play[2]) then ext.fade_arm() else fresh.active, fresh.phase = false, nil end
+            end)
+            say("couldn't continue into host's world: starting fresh in %s instead", play[1])
+        else
+            fresh.active, fresh.phase = false, nil
+            say("the host's world didn't load: trying again")
+        end
         log.info(TAG .. string.format("restored before it stopped (%d): %s", fresh.subs or 0, table.concat(fresh.restored or {}, ", ")))
     end
     local f = sdk.get_managed_singleton("app.FadeManager")
@@ -5579,10 +6273,16 @@ ext.fresh_late = function(t_now)
         return
     end
     fresh.wait_menu_logged = nil
-    if ext.fresh_hold() and not fresh.hold_logged then
-        fresh.hold_logged = true
-        say("in host's lobby on your own save: return to the main menu to join co-op")
-    elseif not ext.fresh_hold() then
+    if ext.fresh_hold() then
+        -- if the user manually loaded their own save while awaiting host world/start, reset pending join phases
+        if fresh.phase == "asked" or fresh.phase == "await_world" then
+            fresh.phase, fresh.parts, fresh.play = nil, nil, nil
+        end
+        if not fresh.hold_logged then
+            fresh.hold_logged = true
+            say("in host's lobby on your own save: return to the main menu (or click 'Return to Main Menu & Join Host Fresh') to sync co-op")
+        end
+    else
         fresh.hold_logged = nil
     end
     if not fresh.active then return end
@@ -5617,10 +6317,12 @@ ext.fresh_draw = function()
             or "Getting the host's world..."
     elseif fresh.phase == "loading_world" then
         msg = "Loading the host's world..."
-    elseif fresh.phase == "asked" or fresh.phase == "starting" then
+    elseif fresh.phase == "asked" then
+        msg = "Connected to host lobby: waiting for host to be in-game..."
+    elseif fresh.phase == "starting" then
         msg = "Starting the co-op playthrough in the host's chapter..."
     elseif ext.fresh_hold() and me.go then
-        msg = "You're in the host's lobby with your own save: go to the main menu (Esc > Quit), the co-op playthrough starts there. Your own save isn't touched."
+        msg = "CO-OP PAUSED (your own save is loaded): Press Insert -> Click 'Return to Main Menu & Join Host Fresh'"
     end
     if msg then draw.text(msg, 960 - #msg * 3.5, 80, 0xFF80FFFF) end
 end
@@ -5908,19 +6610,101 @@ end)()
 ;(function()
 local T_BASE = sdk.typeof("app.structure.GmBaseData")
 local T_DOOR_DATA = sdk.typeof("app.structure.GmDoorData")
+local T_DOUBLE_DOOR = sdk.typeof("app.GmDoubleDoorV3")
+local T_GIM_CORE = sdk.typeof("app.GimmickCore")
+local T_LOCK = sdk.typeof("app.GmLockV2")
 local fix = { count = 0, next_t = 0 }
 ext.doors_fix = fix
+
+local function has_active_lock(comp)
+    local ok, go = pcall(comp.call, comp, "get_GameObject")
+    local cur = ok and go or nil
+    for _ = 1, 3 do
+        if cur == nil then break end
+        local lk = cur:call("getComponent(System.Type)", T_LOCK)
+        if lk and lk:get_field("_IsCurrLock") == true then return true end
+        local okp, par = pcall(function() return cur:call("get_Transform"):call("get_Parent") end)
+        cur = okp and par and par:call("get_GameObject") or nil
+    end
+    return false
+end
+
+local function parent_double_door(comp)
+    local ok, go = pcall(comp.call, comp, "get_GameObject")
+    local cur = ok and go or nil
+    for _ = 1, 3 do
+        if cur == nil then break end
+        local dbl = cur:call("getComponent(System.Type)", T_DOUBLE_DOOR)
+        if dbl then
+            local okc, core = pcall(cur.call, cur, "getComponent(System.Type)", T_GIM_CORE)
+            local okid, cid = pcall(function() return core and core:call("get_ContextID"):call("ToString") end)
+            local gc = okid and cid and gim.by_id and gim.by_id[cid]
+            local oks, sdc = pcall(function() return gc and gc:call("get_SDC") end)
+            return dbl, oks and sdc and sdc:call("getStructureData(System.Type)", T_BASE) or nil
+        end
+        local okp, par = pcall(function() return cur:call("get_Transform"):call("get_Parent") end)
+        cur = okp and par and par:call("get_GameObject") or nil
+    end
+    return nil, nil
+end
+
+local function unlock_base(bd, force_unlock)
+    if bd == nil then return false end
+    local allow = force_unlock or bd:get_field("_IsDone") == true or bd:get_field("_IsInteracted") == true
+    local unlocked = false
+    if allow and bd:get_field("_IsLock") == true then
+        bd:set_field("_IsLock", false)
+        unlocked = true
+    end
+    if allow and bd:get_field("_IsInteractable") == false then
+        bd:set_field("_IsInteractable", true)
+        unlocked = true
+    end
+    if allow and bd:get_field("_IsOperable") == false then
+        bd:set_field("_IsOperable", true)
+        unlocked = true
+    end
+    if unlocked then pcall(bd.call, bd, "onDirty") end
+    return unlocked
+end
 
 local function stuck_doors()
     world.refresh(now())
     gim.contexts_of(now())
-    local out = {}
-    for id in pairs(world.doors or {}) do
+    local out, seen_dbl = {}, {}
+    for id, door in pairs(world.doors or {}) do
         local gc = gim.by_id and gim.by_id[id]
         local ok, sdc = pcall(function() return gc and gc:call("get_SDC") end)
         local dd = ok and sdc and sdc:call("getStructureData(System.Type)", T_DOOR_DATA)
         if dd and dd:get_field("_IsConstMode") == true then
-            out[#out + 1] = { data = dd, base = sdc:call("getStructureData(System.Type)", T_BASE) }
+            local dbl, dbl_base = parent_double_door(door)
+            if dbl then seen_dbl[dbl:get_address()] = true end
+            out[#out + 1] = {
+                data = dd,
+                base = sdc:call("getStructureData(System.Type)", T_BASE),
+                dbl = dbl,
+                dbl_base = dbl_base,
+                force = not has_active_lock(door),
+            }
+        end
+    end
+    for _, dbl in ipairs(world.scene_components(T_DOUBLE_DOOR)) do
+        if not seen_dbl[dbl:get_address()] then
+            local okc, core = pcall(function() return dbl:call("get_GameObject"):call("getComponent(System.Type)", T_GIM_CORE) end)
+            local okid, cid = pcall(function() return core and core:call("get_ContextID"):call("ToString") end)
+            local gc = okid and cid and gim.by_id and gim.by_id[cid]
+            local oks, sdc = pcall(function() return gc and gc:call("get_SDC") end)
+            local dbd = oks and sdc and sdc:call("getStructureData(System.Type)", T_BASE)
+            local lbd, rbd = dbl:get_field("_LBaseData"), dbl:get_field("_RBaseData")
+            local ldd, rdd = dbl:get_field("_LDoorData"), dbl:get_field("_RDoorData")
+            local motion = (ldd and ldd:get_field("_IsMotionFollowMode") == true) or (rdd and rdd:get_field("_IsMotionFollowMode") == true)
+            local leaf_ia = (lbd and lbd:get_field("_IsInteractable") == true) and (rbd and rbd:get_field("_IsInteractable") == true)
+            if dbd and not motion and not has_active_lock(dbl)
+                and (dbd:get_field("_IsDone") == true or dbd:get_field("_IsInteracted") == true or leaf_ia)
+                and (dbd:get_field("_IsInteractable") == false or dbd:get_field("_IsOperable") == false)
+                and dbd:get_field("_IsLock") == true then
+                out[#out + 1] = { dbl = dbl, dbl_base = dbd, force = true }
+            end
         end
     end
     return out
@@ -5953,14 +6737,28 @@ fix.run = function()
         end
         local n, opened = 0, 0
         for _, d in ipairs(stuck_doors()) do
-            d.data:set_field("_IsConstMode", false)
-            d.data:set_field("_IsMotionFollowMode", false)
-            pcall(d.data.call, d.data, "onDirty")
-            if d.base and d.base:get_field("_IsDone") == true and d.base:get_field("_IsLock") == true then
-                d.base:set_field("_IsLock", false)
-                pcall(d.base.call, d.base, "onDirty")
-                opened = opened + 1
+            if d.data then
+                d.data:set_field("_IsConstMode", false)
+                d.data:set_field("_IsMotionFollowMode", false)
+                pcall(d.data.call, d.data, "onDirty")
             end
+            local unlocked = unlock_base(d.base, d.force)
+            if d.dbl then
+                local ldd, rdd = d.dbl:get_field("_LDoorData"), d.dbl:get_field("_RDoorData")
+                for _, side in ipairs({ ldd, rdd }) do
+                    if side then
+                        side:set_field("_IsConstMode", false)
+                        side:set_field("_IsMotionFollowMode", false)
+                        pcall(side.call, side, "onDirty")
+                    end
+                end
+                local lbd, rbd = d.dbl:get_field("_LBaseData"), d.dbl:get_field("_RBaseData")
+                if unlock_base(lbd, d.force) then unlocked = true end
+                if unlock_base(rbd, d.force) then unlocked = true end
+                if unlock_base(d.dbl_base, d.force) then unlocked = true end
+                pcall(d.dbl.call, d.dbl, "updateDoubleDoorState")
+            end
+            if unlocked then opened = opened + 1 end
             n = n + 1
         end
         fix.count, fix.next_t = 0, now() + 3
@@ -6075,9 +6873,12 @@ saves.late = function(t_now)
                 send_ctrl(string.pack("<Bs1", MSG.SAVE, me.chapter))
                 saves.stats.sent = saves.stats.sent + 1
                 say("saved: your partner's game saves too")
-                -- a partner in a co-op playthrough gets our world as saved (what a load of theirs brings back)
-                local p = partner_to_follow and partner_to_follow()
-                if p and p.id ~= LOOPBACK_ID and ext.fresh_send_world then ext.fresh_send_world(p.id) end
+                -- partners in a co-op playthrough get our world as saved (what a load of theirs brings back)
+                if ext.fresh_send_world then
+                    for pid, pr in pairs(peers) do
+                        if pid ~= LOOPBACK_ID and #pr.snaps > 0 then ext.fresh_send_world(pid) end
+                    end
+                end
             end
         end
     end
@@ -6110,9 +6911,9 @@ end
 -- player among its participants) tells us we're held. Your partner frees you by hurting the enemy that
 -- holds you (their hits on it reach your game) or by a melee attack (knife, kick) next to you; the grab
 -- is ended with GrappleFsmController.forceEndGrapple, inside the game's GUI update.
-do
-local REVIVE_TIME, BLEED_OUT, PARTNER_GONE = 2.5, 90, 10
-local REVIVE_RANGE, RESCUE_RANGE = 1.8, 2.5
+;(function()
+local REVIVE_TIME, BLEED_OUT, PARTNER_GONE = 2.0, 90, 10
+local REVIVE_RANGE, RESCUE_RANGE = 2.4, 2.5
 -- Walk, Run, Move, Terrain, Hold, InventoryOpen, Crouch, EquipmentWeapon, QuickTurn, MeleeWepAttack,
 -- Stumble, Cover (the camera stays free)
 local RESTRICT_DOWN = 1 | 2 | 4 | 8 | 16 | 64 | 128 | 256 | 512 | 8192 | 16384 | 32768
@@ -6133,11 +6934,71 @@ local life = {
 }
 ext.life = life
 
-local function partner_here()
-    local p = partner_to_follow and partner_to_follow()
-    if p == nil or (p.id == LOOPBACK_ID and not _G.re9coop_test_life) then return nil end
-    if p.chapter ~= me.chapter or now() - p.last > 3 then return nil end
-    return p
+local REVIVE_GROUP_ID = 8
+local REVIVE_CMD_ID = 1890601913
+local function holding_interact()
+    if _G.reframework then
+        local okf, df = pcall(function() return _G.reframework:is_key_down(0x46) end) -- F (RE9 Interact)
+        local oke, de = pcall(function() return _G.reframework:is_key_down(0x45) end) -- E
+        if (okf and df) or (oke and de) then return true end
+    end
+    local gm = sdk.get_managed_singleton("app.GuiManager")
+    local gic = gm and gm:call("get_InputController")
+    if gic then
+        local ok, d = pcall(gic.call, gic, "isHoldDown(app.GuiCommandInputKind)", 1)
+        if ok and d then return true end
+    end
+    return false
+end
+
+do
+    local T2010 = sdk.find_type_definition("app.UI2010GuiBehavior")
+    local m2010 = T2010 and T2010:get_method("lateUpdate")
+    if m2010 then
+        local pending_u2010, ic_guid = nil, nil
+        sdk.hook(m2010, function(args)
+            pending_u2010 = life.ic_handle and sdk.to_managed_object(args[2]) or nil
+        end, function(retval)
+            local u = pending_u2010
+            pending_u2010 = nil
+            if u and life.ic_handle then
+                pcall(function()
+                    local op = u:get_field("_OpenParam")
+                    local st = op and op:call("get_Setting")
+                    local gid = st and st:call("get_GroupID")
+                    local hold = st and st:call("get_HoldGaugeEnable")
+                    if gid == REVIVE_GROUP_ID and hold then
+                        if ic_guid == nil then
+                            local gt = sdk.find_type_definition("System.Guid")
+                            if gt then ic_guid = ValueType.new(gt) end
+                        end
+                        local ti = u:get_field("_CurrentTypeInfo")
+                        if ti then
+                            for _, fn in ipairs({ "<ActionText>k__BackingField", "_ActionText0" }) do
+                                local tx = ti:get_field(fn)
+                                if tx then
+                                    if ic_guid then pcall(tx.call, tx, "set_MessageId", ic_guid) end
+                                    pcall(tx.call, tx, "set_Message", "Give a hand")
+                                end
+                            end
+                        end
+                    end
+                end)
+            end
+            return retval
+        end)
+    end
+end
+
+local function partners_here()
+    local out = {}
+    local t_now = now()
+    for id, p in pairs(peers) do
+        if (id ~= LOOPBACK_ID or _G.re9coop_test_life) and p.chapter == me.chapter and t_now - (p.last or 0) <= 3 then
+            out[#out + 1] = p
+        end
+    end
+    return out
 end
 
 local function partner_pos(p)
@@ -6147,6 +7008,19 @@ end
 
 local function my_pos()
     return me.go and me.go:call("get_Transform"):call("get_Position")
+end
+
+local function standing_partner(list)
+    local mp = my_pos()
+    local best, best_d
+    for _, p in ipairs(list) do
+        if not (p.flags and p.flags & (FLAG_DOWN | 1024) ~= 0) then
+            local pp = partner_pos(p)
+            local d = (pp and mp) and (pp - mp):length() or 0
+            if best == nil or d < best_d then best, best_d = p, d end
+        end
+    end
+    return best
 end
 
 local function set_nodeath(on)
@@ -6167,7 +7041,7 @@ local function go_down(t_now)
     pcall(life.hp.call, life.hp, "set_Invincible", true)
     if life.grab then life.end_grab = true end
     life.stats.downs = life.stats.downs + 1
-    say("you're down: your partner can get you up (crouch next to you)")
+    say("you're down: your partner can help you up")
 end
 
 local function get_up(t_now, ratio)
@@ -6183,11 +7057,23 @@ local function get_up(t_now, ratio)
     say("back on your feet")
 end
 
--- nobody got us up: we come to next to the partner (no game over, the worlds stay together)
+-- nobody got us up: we come to next to a standing partner (no game over, the worlds stay together)
 life.come_to = function(t_now)
     get_up(t_now, 0.35)
     life.stats.came_to = life.stats.came_to + 1
-    ext.later(function() say("%s", teleport_to_partner()) end)
+    ext.later(function()
+        local p = standing_partner(partners_here())
+        if p and me.pc then
+            local s = p.snaps[#p.snaps]
+            if s and (p.flags or 0) & 512 == 0 then
+                local pos = s.pos + s.rot * Vector3f.new(0, 0, -1.0)
+                local cm = character_manager()
+                local ok = cm and pcall(cm.call, cm, WARP_SIG, me.pc:call("get_ID"), nullable_vec3(pos), nullable_quat(s.rot))
+                if ok then say("went to %s", p.name) return end
+            end
+        end
+        say("%s", teleport_to_partner())
+    end)
     say("you came to next to your partner")
 end
 
@@ -6269,9 +7155,10 @@ ext.life_tick = function(t_now)
         set_nodeath(false)
         return
     end
-    local p = partner_here()
+    local ph = partners_here()
+    local stand_p = standing_partner(ph)
     if life.down_since == nil then
-        set_nodeath(p ~= nil and cfg.revive and world_shared())
+        set_nodeath(#ph > 0 and cfg.revive and world_shared())
         if life.nodeath and (hp:call("get_CurrentHitPoint") or 0) <= 1 and t_now - life.lethal_t < 2 then
             go_down(t_now)
         end
@@ -6284,14 +7171,13 @@ ext.life_tick = function(t_now)
         local core = u and u:call("get_RestrictBlackboardCore")
         local unit = core and core:get_field("<Unit>k__BackingField")
         if unit then pcall(unit.call, unit, "requestRestrictionAction", RESTRICT_DOWN) end
-        if p then life.alone_since = nil else life.alone_since = life.alone_since or t_now end
-        if p and p.flags and p.flags & (FLAG_DOWN | 1024) ~= 0 then -- down or dead: nobody to get us up
+        if #ph > 0 then life.alone_since = nil else life.alone_since = life.alone_since or t_now end
+        if #ph > 0 and stand_p == nil then -- every partner in chapter is down or dead: nobody to get us up
             life.both_since = life.both_since or t_now
         else
             life.both_since = nil
         end
-        local partner_up = p and not (p.flags and p.flags & (FLAG_DOWN | 1024) ~= 0)
-        if cfg.respawn_at_partner and partner_up and t_now - life.down_since > life.come_to_after then
+        if cfg.respawn_at_partner and stand_p ~= nil and t_now - life.down_since > life.come_to_after then
             life.come_to(t_now)
         elseif t_now - life.down_since > BLEED_OUT or (life.alone_since and t_now - life.alone_since > PARTNER_GONE)
             or (life.both_since and t_now - life.both_since > 3) then
@@ -6301,36 +7187,104 @@ ext.life_tick = function(t_now)
     if life.grab and not life.grab.ctl:call("get_IsPlaying") then life.grab, life.end_grab = nil, false end
     me.grabbed = life.grab ~= nil
 
-    -- helping the partner: crouch next to them when they're down, melee next to them when grabbed
+    -- helping any downed/grabbed partner: hold Interact next to nearest downed teammate, melee next to grabbed
     life.revive_for = nil
-    if p and me.go and not life.down_since then
-        local pp, mp = partner_pos(p), my_pos()
-        local d = pp and mp and (pp - mp):length() or 99
+    local want_icon, icon_pos, icon_rate, icon_near = false, nil, 0, false
+    if #ph > 0 and me.go and not life.down_since then
+        local mp = my_pos()
         local common = me.pc:call("get_Common")
-        if p.flags and p.flags & FLAG_DOWN ~= 0 and d <= REVIVE_RANGE and common and common:call("get_IsCrouch") then
-            life.revive_t = life.revive_t + (t_now - (life.revive_last or t_now))
-            life.revive_for = p
-            if life.revive_t >= REVIVE_TIME then
-                life.revive_t = 0
-                send_ctrl(string.pack("<B", MSG.REVIVE), p.id)
+        local best_down, best_dd, best_pp = nil, 99, nil
+        for _, p in ipairs(ph) do
+            local pp = partner_pos(p)
+            local d = pp and mp and (pp - mp):length() or 99
+            if p.flags and p.flags & FLAG_DOWN ~= 0 and d < best_dd then
+                best_down, best_dd, best_pp = p, d, pp
+            end
+            if p.flags and p.flags & FLAG_GRABBED ~= 0 and d <= RESCUE_RANGE and common and common:call("get_IsMeleeAttack") and t_now - life.rescue_t > 1 then
+                life.rescue_t = t_now
+                send_ctrl(string.pack("<B", MSG.RESCUE), p.id)
+            end
+        end
+        if best_down and best_pp then
+            if best_dd <= 12 and not (in_cutscene and in_cutscene()) then
+                want_icon = true
+                icon_pos = best_pp + Vector3f.new(0, 0.75, 0)
+                icon_near = best_dd <= REVIVE_RANGE
+            end
+            if best_dd <= REVIVE_RANGE and holding_interact() then
+                if life.revive_target_id ~= best_down.id then life.revive_t = 0 end
+                life.revive_target_id = best_down.id
+                life.revive_t = life.revive_t + (t_now - (life.revive_last or t_now))
+                life.revive_for = best_down
+                icon_rate = math.min(1.0, life.revive_t / REVIVE_TIME)
+                if life.revive_t >= REVIVE_TIME then
+                    life.revive_t = 0
+                    life.revive_target_id = nil
+                    send_ctrl(string.pack("<B", MSG.REVIVE), best_down.id)
+                    want_icon = false
+                end
+            else
+                life.revive_t, life.revive_target_id = 0, nil
             end
         else
-            life.revive_t = 0
+            life.revive_t, life.revive_target_id = 0, nil
         end
-        local grabbed = p.flags and p.flags & FLAG_GRABBED ~= 0
-        if grabbed and d <= RESCUE_RANGE and common and common:call("get_IsMeleeAttack") and t_now - life.rescue_t > 1 then
-            life.rescue_t = t_now
-            send_ctrl(string.pack("<B", MSG.RESCUE), p.id)
-        end
+    else
+        life.revive_t, life.revive_target_id = 0, nil
     end
+    life.revive_next = { want = want_icon, pos = icon_pos, rate = icon_rate, near = icon_near }
     life.revive_last = t_now
 end
 
--- inside the game's GUI update: end a grab
+-- inside the game's GUI update: end a grab & update native GuiInteractIcon
 ext.life_gui = function()
     if life.end_grab and life.grab then
         life.end_grab = false
         pcall(life.grab.ctl.call, life.grab.ctl, "forceEndGrapple(System.Boolean)", false)
+    end
+    local rn = life.revive_next
+    local gm = sdk.get_managed_singleton("app.GuiManager")
+    local ic = gm and gm:call("get_InteractIcon")
+    if not (me.go ~= nil and rn and rn.want and rn.pos and ic) then
+        if life.ic_handle then
+            local vc = ic and ic:call("get_ViewController")
+            if vc then pcall(vc.call, vc, "close(app.GuiInteractIconHandle)", life.ic_handle) end
+            life.ic_handle = nil
+        end
+        return
+    end
+    if life.ic_open == nil then
+        life.ic_open = sdk.create_instance("app.GuiInteractIconOpenSetting"):add_ref()
+        life.ic_set = sdk.create_instance("app.GuiInteractIconSetting"):add_ref()
+        local T_GID = sdk.find_type_definition("app.GuiInteractIconGuideID")
+        local gf = T_GID and (T_GID:get_field("ID043") or T_GID:get_field("Carry") or T_GID:get_field("Pickup"))
+        local g_val = gf and gf:get_data(nil)
+        life.ic_set:call("set_GroupID", REVIVE_GROUP_ID)
+        life.ic_set:call("set_InputCommand", REVIVE_CMD_ID)
+        life.ic_set:call("set_HoldGaugeEnable", true)
+        if g_val then pcall(life.ic_set.call, life.ic_set, "set_GuideID", g_val) end
+        pcall(life.ic_set.call, life.ic_set, "set_LayoutType", 1)
+        life.ic_open:call("set_Setting", life.ic_set)
+        life.ic_open:call("set_IsMulti", false)
+        life.ic_open:call("set_IsAutoClose", false)
+    end
+    if life.ic_vpos == nil then
+        local t_vp = sdk.find_type_definition("via.Position")
+        if t_vp then life.ic_vpos = ValueType.new(t_vp) end
+    end
+    if life.ic_vpos then
+        life.ic_vpos:set_field("x", rn.pos.x)
+        life.ic_vpos:set_field("y", rn.pos.y)
+        life.ic_vpos:set_field("z", rn.pos.z)
+        pcall(life.ic_set.call, life.ic_set, "set_Position", life.ic_vpos)
+    end
+    life.ic_set:call("set_IconState", rn.near and 1 or 0)
+    life.ic_set:call("set_HoldGaugeRate", rn.rate or 0)
+    if life.ic_handle == nil then
+        local ok, h = pcall(ic.call, ic, "open(app.GuiInteractIconOpenSetting)", life.ic_open)
+        if ok and h then life.ic_handle = h end
+    else
+        pcall(life.ic_handle.call, life.ic_handle, "applySetting(app.GuiInteractIconSetting)", life.ic_set)
     end
 end
 
@@ -6339,29 +7293,26 @@ ext.life_draw = function()
     if life.down_since and not life.dead then
         local come = cfg.respawn_at_partner
         local left = math.max(0, math.ceil((come and life.come_to_after or BLEED_OUT) - (now() - life.down_since)))
-        local msg = come and string.format("You're down. Your partner can get you up (crouch next to you), or you come to next to them in %d s", left)
-            or string.format("You're down. Your partner can get you up (crouch next to you). %d s", left)
+        local msg = come and string.format("Downed — partner can hold Interact to help you up (%d s)", left)
+            or string.format("Downed — partner can help you up (%d s)", left)
         draw.text(msg, cx - #msg * 3.5, 520, 0xFF4040FF)
     end
+    local incap_y = 560
     for _, p in pairs(peers) do
         local pup = p.puppet
         local hpos = pup and pup.state == "ready" and pup:head_position()
         local sp = hpos and draw.world_to_screen(hpos + Vector3f.new(0, 0.6, 0))
-        if p.flags and p.flags & FLAG_DOWN ~= 0 then
-            local msg = life.revive_for == p and string.format("Getting %s up... %d%%", p.name, math.floor(life.revive_t * 100 / REVIVE_TIME))
-                or string.format("%s is down: crouch next to them", p.name)
-            if sp then draw.text(msg, sp.x - #msg * 3.5, sp.y, 0xFF4040FF) end
-            draw.text(msg, cx - #msg * 3.5, 560, 0xFF4040FF)
-        elseif p.flags and p.flags & FLAG_GRABBED ~= 0 then
-            local msg = string.format("%s is grabbed: shoot the enemy or hit it next to them", p.name)
+        if p.flags and p.flags & FLAG_GRABBED ~= 0 then
+            local msg = string.format("%s is grabbed", p.name)
             if sp then draw.text(msg, sp.x - #msg * 3.5, sp.y, 0xFF40A0FF) end
         elseif p.flags and p.flags & 1024 ~= 0 then
-            local msg = string.format("%s didn't make it: back with you once they press Continue", p.name)
-            draw.text(msg, cx - #msg * 3.5, 560, 0xFF4040FF)
+            local msg = string.format("%s is incapacitated", p.name)
+            draw.text(msg, cx - #msg * 3.5, incap_y, 0xFF4040FF)
+            incap_y = incap_y + 24
         end
     end
 end
-end
+end)()
 
 
 local function set_loopback(v)
@@ -6468,7 +7419,9 @@ local function tick_session(t_now)
             session.rj = { till = t_now + 180, next = t_now + 2, tries = 0 }
             say("the co-op session dropped: reconnecting...")
         end
-    elseif session.rj == nil and not session.started and cfg.auto_rejoin and cfg.last_host ~= "" and me.go
+    elseif session.rj == nil and not session.started and cfg.auto_rejoin and cfg.last_host ~= ""
+        and ((me.go ~= nil and not (cfg.fresh_join and not cfg.last_was_host))
+            or (not cfg.last_was_host and cfg.fresh_join and ext.fresh and ext.fresh.title))
         and not _G.re9coop_test_no_rejoin then -- (dev bridge: tests never pick an old session up)
         session.started = true
         local age = os.time() - cfg.last_t
@@ -6485,7 +7438,7 @@ local function tick_session(t_now)
         else
             rj.next, rj.tries = t_now + 6, rj.tries + 1
             if cfg.last_was_host then
-                net.host(2, cfg.public_lobby and 2 or 1)
+                net.host(ext.MAX_PLAYERS or 4, cfg.public_lobby and 2 or 1)
             else
                 local target
                 for _, f in ipairs(net.friends() or {}) do
@@ -6514,14 +7467,14 @@ local function tick_send(t_now)
     end
     if t_now >= me.next_weapon_check then
         me.next_weapon_check = t_now + 0.25
-        local ok, mesh, mat, wgo = pcall(read_weapon, me.pc, me.go)
+        local ok, mesh, mat, wgo, pj, px, py, pz, rw, rx, ry, rz = pcall(read_weapon, me.pc, me.go)
         if ok then
             local a = addr(wgo)
             if a ~= me.weapon_go_addr then
                 me.weapon_go_addr = a
                 me.weapon_sc = wgo and wgo:call("getComponent(System.Type)", TYPE_SOUND) or nil
             end
-            local blob = string.pack("<Bs2s2", MSG_WEAPON, mesh, mat)
+            local blob = string.pack("<Bs2s2s1fffffff", MSG_WEAPON, mesh, mat, pj, px, py, pz, rw, rx, ry, rz)
             if blob ~= me.weapon_blob then
                 me.weapon_blob = blob
                 send_ctrl(blob)
@@ -6538,7 +7491,7 @@ local function tick_send(t_now)
     local st = session.status
     if not loopback and (st == nil or st.state ~= "in_lobby" or session.last_members == "") then return end
     local ok, data = pcall(msg_pose, t_now)
-    if ok and net then
+    if ok and data and net then
         local n = net.send(data, false, CH_POSE)
         stats.tx, stats.tx_bytes = stats.tx + n, stats.tx_bytes + #data * n
     end
@@ -6561,6 +7514,7 @@ local function scene_leaving()
     if ext.life then ext.life.hp, ext.life.hp_addr, ext.life.grab = nil, 0, nil end
     if ext.sync_scene then ext.sync_scene() end
     if ext.mark_scene then ext.mark_scene() end
+    if ext.charsel_scene_leaving then ext.charsel_scene_leaving() end
     ext.jobs = {} -- the partner's door pushes, pickups and story steps were for the old scene
     collectgarbage("collect")
 end
@@ -6585,8 +7539,10 @@ re.on_pre_application_entry("UpdateBehavior", function()
         receive()
         for _, p in pairs(peers) do update_peer(p, t_now) end
         enemies_update(t_now)
+        if ext.charsel_tick then ext.charsel_tick(t_now) end
         if ext.life_tick then ext.life_tick(t_now) end
         if ext.ground_tick then ext.ground_tick(t_now) end
+        if ext.lobby_tick then ext.lobby_tick(t_now) end
     end)
     if not ok then say("error: %s", tostring(err)) end
     if t_now - stats.rate_t >= 1 then
@@ -6620,6 +7576,7 @@ re.on_application_entry("LateUpdateBehavior", function()
     if not ok then say("co-op playthrough error: %s", tostring(err)) end
     ok, err = pcall(ext.check_late, t_now)
     if not ok then say("sync check error: %s", tostring(err)) end
+    if ext.lobby_late then pcall(ext.lobby_late) end
 end)
 
 re.on_frame(function()
@@ -6638,6 +7595,9 @@ re.on_frame(function()
     end
     if ext.life_draw then pcall(ext.life_draw) end
     if ext.fresh_draw then pcall(ext.fresh_draw) end
+    if ext.lobby_draw then pcall(ext.lobby_draw) end
+    if ext.lobby_ui then pcall(ext.lobby_ui) end
+    if ext.hud_draw then pcall(ext.hud_draw) end
     if ext.mark_draw then
         local ok, err = pcall(ext.mark_draw)
         if not ok then
@@ -6654,8 +7614,8 @@ re.on_frame(function()
             if sp then
                 local last = p.snaps[#p.snaps]
                 local hp = (last and last.hp_max and last.hp_max > 0) and string.format("  %d%%", math.floor(last.hp * 100 / last.hp_max)) or ""
-                local my = me.go and me.go:call("get_Transform"):call("get_Position")
-                local dist = my and (hpos - my):length() or 0
+                local ok_my, my = pcall(function() return me.go and me.go:call("get_Transform"):call("get_Position") end)
+                local dist = (ok_my and my) and (hpos - my):length() or 0
                 local label = p.name .. hp .. (p.rtt and string.format("  %d ms", math.floor(p.rtt * 1000)) or "")
                     .. (dist > 10 and string.format("  %d m", math.floor(dist + 0.5)) or "")
                 draw.text(label, sp.x - #label * 3.5, sp.y, 0xFFFFFFFF)
@@ -6665,6 +7625,7 @@ re.on_frame(function()
 end)
 
 re.on_script_reset(function()
+    if ext.lobby_reset then pcall(ext.lobby_reset) end
     pcall(enemies_reset, me.go ~= nil)
     for id in pairs(peers) do
         local p = peers[id]
@@ -6676,6 +7637,1638 @@ re.on_script_reset(function()
         net.set_loopback(false, 0)
     end
 end)
+
+-------------------------------------------------------------------------------------------------
+-- character selection (Leon / Grace in any chapter)
+-------------------------------------------------------------------------------------------------
+;(function()
+local PRESETS = {
+    cp_A000 = { label = "Leon", model = 100, preset = 3, unit_type = "app.PlayerContextUnit_Cp_A0",
+        data_type = "app.structure.Cp_A0Data", getter = "get_Cp_A0Unit", setter = "set_Cp_A0Unit",
+        d_getter = "get_Cp_A0Data", d_setter = "set_Cp_A0Data", donors = { "Chap4_00", "Chap4_10" } },
+    cp_A100 = { label = "Grace", model = 200, preset = 2, unit_type = "app.PlayerContextUnit_Cp_A1",
+        data_type = "app.structure.Cp_A1Data", getter = "get_Cp_A1Unit", setter = "set_Cp_A1Unit",
+        d_getter = "get_Cp_A1Data", d_setter = "set_Cp_A1Data", donors = { "Chap3_02", "Chap1_01" } },
+}
+local cs = {
+    story_kind = nil, real_chapter = nil, co = nil, target = nil,
+    swapping = false, auto_tried = 0, status = "",
+}
+ext.charsel = cs
+
+local function is_swapped()
+    return cs.story_kind ~= nil and me.go ~= nil and me.kind ~= "" and me.kind ~= "?" and me.kind ~= cs.story_kind
+end
+cs.is_swapped = is_swapped
+
+ext.should_block_game_save = function()
+    if ext.fresh and ext.fresh.active then return true, "fresh" end
+    if is_swapped() then return true, "swapped" end
+    return false, nil
+end
+
+ext.charsel_chapter = function(fchap)
+    if cs.real_chapter and cs.real_chapter ~= "" then return cs.real_chapter end
+    return fchap
+end
+me.charsel_chapter = ext.charsel_chapter
+
+ext.charsel_on_player = function(m)
+    if not cs.swapping and (cs.story_kind == nil or cs.real_chapter == nil) and m.kind ~= "" and m.kind ~= "?" then
+        cs.story_kind = m.kind
+        cs.real_chapter = m.chapter
+    end
+end
+me.charsel_on_player = ext.charsel_on_player
+
+ext.charsel_scene_leaving = function()
+    cs.co, cs.swapping = nil, false
+    cs.story_kind, cs.real_chapter, cs.auto_tried, cs.persp_applied, cs.status = nil, nil, 0, nil, ""
+end
+
+local function make_montage(m, p)
+    local mt = ValueType.new(sdk.find_type_definition("app.MontageID"))
+    mt:set_field("<ModelID>k__BackingField", m)
+    mt:set_field("<PresetID>k__BackingField", p)
+    return mt
+end
+
+local function activate_donor(go, donors)
+    local f = go:call("get_Folder")
+    while f and f:call("get_Name") ~= "MainGame" do f = f:call("get_Parent") end
+    if f == nil then return false end
+    for _, dname in ipairs(donors) do
+        local c = f:call("get_Child")
+        local chap
+        while c do
+            if c:call("get_Name") == dname then chap = c break end
+            c = c:call("get_Next")
+        end
+        if chap then
+            chap:call("set_Standby", true)
+            chap:call("activate")
+            local pool
+            for _ = 1, 60 do
+                coroutine.yield()
+                local sc = chap:call("get_Child")
+                while sc do
+                    if sc:call("get_Name") == (dname .. "_CharacterPool") then pool = sc break end
+                    sc = sc:call("get_Next")
+                end
+                if pool then break end
+            end
+            if pool then
+                pool:call("set_Standby", true)
+                pool:call("activate")
+                for _ = 1, 10 do coroutine.yield() end
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function lift_item_bans()
+    local im = sdk.get_managed_singleton("app.ItemManager")
+    local cat = im and im:get_field("_ItemCatalog")
+    local d = cat and cat:get_field("_Dict")
+    if d == nil then return end
+    local n = d:get_field("_count") or 0
+    for i, e in ipairs(elements(d:get_field("_entries")) or {}) do
+        if i > n then break end
+        if (e:get_field("hashCode") or -1) >= 0 then
+            local mi = e:get_field("value")
+            local item = mi and mi:get_field("_Value")
+            if item then
+                local ok_ig, ig = pcall(item.get_field, item, "_IgnoreContainInventories")
+                if ok_ig and ig then pcall(ig.call, ig, "Clear") end
+            end
+        end
+    end
+end
+ext.lift_item_bans = lift_item_bans
+
+local function link_by_id(cm, id_s)
+    local coord = cm:call("get_LinkCoordinator")
+    local links = coord and coord:call("get_CharacterLinkInfoList")
+    local sz = links and links:get_field("_size") or 0
+    local items = links and links:get_field("_items")
+    for i = 0, sz - 1 do
+        local l = items:GetValue(i)
+        local cid = l and l:call("get_ContextID")
+        if cid and cid:call("ToString") == id_s then return l end
+    end
+end
+
+local function run_swap(target_kind)
+    local spec = PRESETS[target_kind]
+    if spec == nil or me.go == nil or me.pc == nil then cs.swapping = false return end
+    local cm = sdk.get_managed_singleton("app.CharacterManager")
+    local kt = sdk.find_type_definition("app.CharacterKindID")
+    local kind_f = kt and kt:get_field(target_kind)
+    local kind_obj = kind_f and kind_f:get_data(nil)
+    if cm == nil or kind_obj == nil then cs.swapping = false cs.status = "character type unavailable" return end
+
+    local pc, go = me.pc, me.go
+    if cs.story_kind == nil then cs.story_kind = me.kind end
+    if cs.real_chapter == nil or cs.real_chapter == "" then cs.real_chapter = me.chapter end
+    local id = pc:call("get_ID")
+    local id_s = id:call("ToString")
+    local tr = go:call("get_Transform")
+    local pos, rot = tr:call("get_Position"), tr:call("get_Rotation")
+
+    local orig_eq = go:call("getComponent(System.Type)", sdk.typeof("app.PlayerEquipment"))
+    local orig_inv = orig_eq and orig_eq:get_field("_Inventory") or nil
+    if orig_inv then orig_inv:add_ref() end
+    local orig_wids, orig_equip_wid = {}, nil
+    if orig_eq then
+        local ok_ew, ew = pcall(orig_eq.call, orig_eq, "get_EquipWeaponID")
+        if ok_ew and ew then orig_equip_wid = ew end
+        local ws = orig_eq:call("getWeapons")
+        for _, w in ipairs(ws and elements(ws) or {}) do
+            local okw, wid = pcall(w.call, w, "get_WeaponID")
+            if okw and wid then orig_wids[#orig_wids + 1] = wid end
+        end
+    end
+    local fl_bits = 0
+    if me.flashlight then
+        local bb = me.flashlight:get_field("_OwnerLightBlackboardUnit")
+        if bb then
+            if pcall(bb.call, bb, "get_HasFlashLight") and bb:call("get_HasFlashLight") then fl_bits = fl_bits | 1 end
+            if pcall(bb.call, bb, "get_HasLighter") and bb:call("get_HasLighter") then fl_bits = fl_bits | 2 end
+        end
+    end
+
+    local l0 = link_by_id(cm, id_s)
+    local seed = l0 and l0:read_dword(0x38) or 0
+    local purpose = l0 and l0:read_dword(0x3c) or 0
+
+    cs.status = "loading " .. spec.label .. "..."
+    activate_donor(go, spec.donors)
+    pcall(lift_item_bans)
+
+    local mm = cm:call("get_MontageManager")
+    local mont = make_montage(spec.model, spec.preset)
+    if mm then
+        pcall(mm.call, mm, "addRef(app.CharacterKindID, app.MontageID)", kind_obj, mont)
+        local t0 = os.clock()
+        while mm:call("isLoading") and os.clock() - t0 < 15 do coroutine.yield() end
+        for _ = 1, 5 do coroutine.yield() end
+    end
+
+    cm:call("requestSuspend", id, false)
+    local t0 = os.clock()
+    while (link_by_id(cm, id_s) ~= nil or pc:call("get_Updater") ~= nil) and os.clock() - t0 < 10 do
+        coroutine.yield()
+    end
+    if pc:call("get_Updater") ~= nil then cs.status = "swap failed (suspend)" cs.swapping = false return end
+
+    local unit = pc:call(spec.getter)
+    if not unit then
+        unit = sdk.create_instance(spec.unit_type, true):add_ref()
+        unit:call(".ctor")
+        pc:call(spec.setter, unit)
+    end
+    if not unit:call(spec.d_getter) then
+        local d = sdk.create_instance(spec.data_type, true):add_ref()
+        d:call(".ctor")
+        unit:call(spec.d_setter, d)
+    end
+    pc:call("get_ContextUnitArray"):call("SetValue(System.Object, System.Int32)", unit, 3)
+    pc:call("set_KindID(app.CharacterKindID)", kind_obj)
+
+    cm:call("requestSpawn", id, kind_obj, mont, seed, false, purpose)
+    t0 = os.clock()
+    local up
+    while os.clock() - t0 < 15 do
+        coroutine.yield()
+        local l = link_by_id(cm, id_s)
+        up = pc:call("get_Updater")
+        if l and l:read_dword(0x40) == 3 and up then break end
+    end
+    if not up then cs.status = "swap failed (spawn)" cs.swapping = false return end
+
+    local ngo = up:call("get_GameObject")
+    pcall(cm.call, cm, "set_PlayerContextFast", pc)
+    pcall(function()
+        local c = cm:call("get_SwitchPlayerControlChecker")
+        c:call("set_PrevActivePlayerID(app.ContextID)", c:call("get_ActivePlayerID"))
+        c:call("set_ActivePlayerID(app.ContextID)", id)
+        c:call("set_ChangeActivePlayerTrigger(System.Boolean)", true)
+    end)
+    pcall(up.call, up, "setInputControl")
+    local drv = up:get_field("<InputDriver>k__BackingField")
+    if drv then drv:set_field("<IsEnable>k__BackingField", true) end
+    local ts = sdk.get_managed_singleton("app.CameraSystem"):call("get_TargetSubSystem")
+    if ts then pcall(ts.call, ts, "registerCameraTargetObject(via.GameObject)", ngo) end
+
+    local T_NQ = sdk.find_type_definition("System.Nullable`1<via.Quaternion>")
+    local nv = ValueType.new(T_NV3); nv:write_byte(0, 1); nv:write_float(16, pos.x); nv:write_float(20, pos.y); nv:write_float(24, pos.z)
+    local nq = ValueType.new(T_NQ); nq:write_byte(0, 1); nq:write_float(16, rot.x); nq:write_float(20, rot.y); nq:write_float(24, rot.z); nq:write_float(28, rot.w)
+    pcall(cm.call, cm, "requestWarp(app.ContextID, System.Nullable`1<via.vec3>, System.Nullable`1<via.Quaternion>)", id, nv, nq)
+
+    coroutine.yield()
+    local view = ngo:call("getComponent(System.Type)", sdk.typeof("app.SwitchPlayerView"))
+    if view then view:set_field("_SelfInitTrigger", true) end
+    t0 = os.clock()
+    local asked = false
+    while os.clock() - t0 < 6 do
+        coroutine.yield()
+        local hub = up:get_field("UpdateUnitHub")
+        local fsm = ngo:call("getComponent(System.Type)", sdk.typeof("via.motion.MotionFsm2"))
+        local lay = fsm and fsm:call("getLayer(System.UInt32)", 0)
+        local res = lay and lay:call("get_MotionFsm2Resource")
+        if hub and hub:get_field("<Active>k__BackingField") and res then break end
+        if not asked and os.clock() - t0 > 0.25 then
+            asked = true
+            pcall(function() cm:call("get_SwitchPlayerViewChecker"):call("switchProc") end)
+        end
+    end
+
+    for _ = 1, 5 do coroutine.yield() end
+    if fl_bits ~= 0 and me.flashlight then
+        local bb = me.flashlight:get_field("_OwnerLightBlackboardUnit")
+        if bb then
+            if fl_bits & 1 ~= 0 then
+                pcall(bb.call, bb, "set_HasFlashLight", true)
+                pcall(bb.call, bb, "set_IsSelfControlFlashLight", true)
+                pcall(bb.call, bb, "set_DisableSelfControlFlashLightByExternal", false)
+                pcall(bb.call, bb, "set_IsDisableFlashLightSwitching", false)
+            end
+            if fl_bits & 2 ~= 0 then pcall(bb.call, bb, "set_HasLighter", true) end
+        end
+    end
+    local neq = ngo:call("getComponent(System.Type)", sdk.typeof("app.PlayerEquipment"))
+    if neq and orig_inv then
+        pcall(neq.call, neq, "setup(app.PlayerContext, app.Inventory)", pc, orig_inv)
+        coroutine.yield()
+        local have = {}
+        for _, w in ipairs(elements(neq:call("getWeapons")) or {}) do
+            local okw, wid = pcall(w.call, w, "get_WeaponID")
+            if okw and wid then have[wid:call("ToString")] = true end
+        end
+        for _, wid in ipairs(orig_wids) do
+            if not have[wid:call("ToString")] then
+                pcall(neq.call, neq, "addWeapon(app.WeaponID, System.Action`1<app.Arms>)", wid, nil)
+            end
+        end
+        for _ = 1, 5 do coroutine.yield() end
+        if orig_equip_wid then
+            pcall(neq.call, neq, "equipWeaponForce(app.WeaponID)", orig_equip_wid)
+        end
+    end
+    cs.swapping = false
+    cs.status = "playing as " .. spec.label
+    say("character switched to %s (%s)", spec.label, target_kind)
+end
+
+function cs.request(target_kind)
+    if cs.swapping or me.go == nil then return false end
+    if target_kind == "auto" then
+        if cs.story_kind == nil or me.kind == cs.story_kind then return false end
+        target_kind = cs.story_kind
+    end
+    if not PRESETS[target_kind] or me.kind == target_kind then return false end
+    if in_cutscene and in_cutscene() then cs.status = "wait for cutscene to end" return false end
+    cs.swapping = true
+    cs.target = target_kind
+    cs.co = coroutine.create(function() run_swap(target_kind) end)
+    return true
+end
+
+local function apply_perspective(force)
+    if me.go == nil or me.pc == nil or cs.swapping then return end
+    if ext.settled and not ext.settled() then return end
+    local pref = cfg.perspective or "auto"
+    local key = tostring(me.go_addr) .. "|" .. tostring(pref)
+    if not force and cs.persp_applied == key then return end
+    local cm = sdk.get_managed_singleton("app.CharacterManager")
+    local chk = cm and cm:call("get_SwitchPlayerViewChecker")
+    local id = me.pc:call("get_ID")
+    if chk == nil or id == nil then return end
+    local ok = false
+    if pref == "fps" or pref == "tps" then
+        local mode = pref == "fps" and 1 or 0 -- app.PlayerMode: 0 = TPS, 1 = FPS
+        ok = pcall(chk.call, chk, "setOverwriteMode(System.String, app.ContextID, app.PlayerMode, System.Action)", "re9coop", id, mode, nil)
+    else
+        ok = pcall(chk.call, chk, "clearOverwriteMode(System.String, app.ContextID)", "re9coop", id)
+    end
+    if ok then
+        pcall(chk.call, chk, "switchProc")
+        cs.persp_applied = key
+    end
+end
+ext.apply_perspective = apply_perspective
+cs.apply_perspective = apply_perspective
+
+ext.charsel_tick = function()
+    if cs.co then
+        if coroutine.status(cs.co) == "dead" then
+            cs.co, cs.swapping = nil, false
+        else
+            local ok, err = coroutine.resume(cs.co)
+            if not ok then
+                cs.status = "swap error"
+                cs.co, cs.swapping = nil, false
+                say("character swap failed: %s", tostring(err))
+            end
+        end
+        return
+    end
+    if cfg.char_pref ~= "auto" and me.go ~= nil and cs.auto_tried ~= me.go_addr
+        and ext.settled and ext.settled() and not (in_cutscene and in_cutscene()) then
+        cs.auto_tried = me.go_addr
+        if me.kind ~= cfg.char_pref then cs.request(cfg.char_pref) end
+    end
+    if me.go ~= nil and not (in_cutscene and in_cutscene()) then
+        apply_perspective(false)
+    end
+end
+end)()
+
+-------------------------------------------------------------------------------------------------
+-- title co-op lobby, 3D diorama and partner HUD
+-------------------------------------------------------------------------------------------------
+;(function()
+local IDLE_PRESETS = {
+    cp_A100 = {
+        appear = { kind = "cp_A100", skel = "Character/ch/ch02/ch02.refskel", parts = {
+            { slot = "01", mesh = "Character/ch/ch02/0200/01/00/ch0200_01_00.mesh", mat = "Character/ch/ch02/0200/01/00/ch0200_01_00_00.mdf2" },
+            { slot = "02", mesh = "Character/ch/ch02/0200/02/00/ch0200_02_00.mesh", mat = "Character/ch/ch02/0200/02/00/ch0200_02_00_00.mdf2" },
+            { slot = "09", mesh = "Character/ch/ch02/0200/09/00/ch0200_09_00.mesh", mat = "Character/ch/ch02/0200/09/00/ch0200_09_00_00.mdf2" },
+            { slot = "10", mesh = "Character/ch/ch02/0200/10/00/ch0200_10_00.mesh", mat = "Character/ch/ch02/0200/10/00/ch0200_10_00_00.mdf2" },
+            { slot = "14", mesh = "Character/ch/ch02/0200/14/00/ch0200_14_00.mesh", mat = "Character/ch/ch02/0200/14/00/ch0200_14_00_00.mdf2" },
+            { slot = "21", mesh = "Character/ch/ch02/0200/21/00/ch0200_21_00.mesh", mat = "Character/ch/ch02/0200/21/00/ch0200_21_00_00.mdf2" },
+            { slot = "40", mesh = "Character/ch/ch02/0200/40/00/ch0200_40_00.mesh", mat = "Character/ch/ch02/0200/40/00/ch0200_40_00_00.mdf2" },
+            { slot = "50", mesh = "Character/ch/ch02/0200/50/00/ch0200_50_00.mesh", mat = "Character/ch/ch02/0200/50/00/ch0200_50_00_00.mdf2" },
+        }, names = {
+            "root", "C_Prop_Root_A", "Hip", "R_Leg_Upper", "R_Leg_Lower", "R_Leg_Ankle", "R_Leg_Foot", "R_Leg_Toes",
+            "R_Leg_ToesEnd", "R_Prop_Hip_A", "Spine_0", "Spine_1", "Spine_2", "R_Arm_Clavicle", "R_Arm_Upper",
+            "R_Arm_Lower", "R_Arm_Hand", "R_Hand_Palm", "R_Hand_PinkyF_1", "R_Hand_PinkyF_2", "R_Hand_PinkyF_3",
+            "R_Hand_RingF_1", "R_Hand_RingF_2", "R_Hand_RingF_3", "R_Wep", "R_Hand_ThumbF_1", "R_Hand_ThumbF_2",
+            "R_Hand_ThumbF_3", "R_Hand_MiddleF_1", "R_Hand_MiddleF_2", "R_Hand_MiddleF_3", "R_Hand_IndexF_1",
+            "R_Hand_IndexF_2", "R_Hand_IndexF_3", "L_Arm_Clavicle", "L_Arm_Upper", "L_Arm_Lower", "L_Arm_Hand",
+            "L_Hand_MiddleF_1", "L_Hand_MiddleF_2", "L_Hand_MiddleF_3", "L_Wep", "L_Hand_Palm", "L_Hand_RingF_1",
+            "L_Hand_RingF_2", "L_Hand_RingF_3", "L_Hand_PinkyF_1", "L_Hand_PinkyF_2", "L_Hand_PinkyF_3",
+            "L_Hand_ThumbF_1", "L_Hand_ThumbF_2", "L_Hand_ThumbF_3", "L_Hand_IndexF_1", "L_Hand_IndexF_2",
+            "L_Hand_IndexF_3", "Neck_0", "Neck_1", "Head_0", "C_Prop_Cam_A", "L_Leg_Upper", "L_Leg_Lower",
+            "L_Leg_Ankle", "L_Leg_Foot", "L_Leg_Toes", "L_Leg_ToesEnd", "C_Prop_Spine2_A", "C_Prop_Ground_A", "GroundAngle",
+        } },
+        root = Vector3f.new(0.0000, 0.0000, 0.0000),
+        hip = Vector3f.new(0.0000, 0.9438, 0.0000),
+        j = {
+            Quaternion.new(1.0000, 0.0000, 0.0000, 0.0000), Quaternion.new(1.0000, 0.0000, 0.0000, 0.0000),
+            Quaternion.new(0.7045, -0.0975, -0.1132, 0.6938), Quaternion.new(-0.0096, 0.9987, -0.0345, -0.0349),
+            Quaternion.new(0.9939, 0.0001, 0.1104, -0.0006), Quaternion.new(0.9949, -0.0555, -0.0767, -0.0336),
+            Quaternion.new(0.7032, -0.0050, -0.7108, -0.0158), Quaternion.new(1.0000, 0.0000, -0.0004, -0.0000),
+            Quaternion.new(1.0000, 0.0000, 0.0000, -0.0000), Quaternion.new(0.7071, 0.0000, 0.0000, -0.7071),
+            Quaternion.new(0.9776, 0.1482, -0.1482, -0.0166), Quaternion.new(0.9792, -0.0000, 0.2030, 0.0000),
+            Quaternion.new(0.9974, 0.0000, 0.0722, -0.0000), Quaternion.new(0.0550, 0.7611, -0.6275, 0.1548),
+            Quaternion.new(0.8448, 0.1373, 0.0420, -0.5155), Quaternion.new(0.9544, -0.0000, -0.2985, 0.0000),
+            Quaternion.new(0.9824, 0.1738, 0.0417, 0.0537), Quaternion.new(0.9982, -0.0180, -0.0426, -0.0387),
+            Quaternion.new(0.8550, -0.2164, 0.1258, -0.4542), Quaternion.new(0.8109, 0.0000, 0.0000, -0.5852),
+            Quaternion.new(0.9085, 0.0000, 0.0000, -0.4179), Quaternion.new(0.8104, -0.1794, 0.1296, -0.5425),
+            Quaternion.new(0.8312, 0.0000, 0.0000, -0.5560), Quaternion.new(0.8987, 0.0000, 0.0000, -0.4385),
+            Quaternion.new(0.5325, -0.6184, -0.2941, 0.4975), Quaternion.new(0.6302, 0.5634, -0.4965, 0.1971),
+            Quaternion.new(0.9278, 0.0000, 0.0000, -0.3731), Quaternion.new(0.9744, 0.0000, 0.0000, -0.2250),
+            Quaternion.new(0.8535, -0.1010, 0.0945, -0.5024), Quaternion.new(0.7687, 0.0000, 0.0000, -0.6396),
+            Quaternion.new(0.8848, 0.0000, 0.0000, -0.4660), Quaternion.new(0.9788, -0.0345, -0.0320, -0.1995),
+            Quaternion.new(0.9991, 0.0000, 0.0000, -0.0434), Quaternion.new(0.9999, 0.0000, 0.0000, -0.0150),
+            Quaternion.new(0.6352, 0.2137, 0.1261, -0.7314), Quaternion.new(0.8302, 0.1702, -0.1006, -0.5212),
+            Quaternion.new(-0.9674, 0.0000, 0.2532, 0.0000), Quaternion.new(0.9686, 0.2352, -0.0016, 0.0805),
+            Quaternion.new(0.9963, -0.0003, -0.0350, -0.0788), Quaternion.new(0.9559, 0.0000, 0.0000, -0.2937),
+            Quaternion.new(0.9878, 0.0000, 0.0000, -0.1557), Quaternion.new(0.9979, 0.0645, 0.0000, 0.0000),
+            Quaternion.new(0.9928, -0.1049, -0.0391, -0.0423), Quaternion.new(0.9859, -0.0415, 0.0539, -0.1530),
+            Quaternion.new(0.9541, 0.0000, 0.0000, -0.2994), Quaternion.new(0.9736, 0.0000, 0.0000, -0.2281),
+            Quaternion.new(0.9766, -0.0615, 0.0859, -0.1874), Quaternion.new(0.9416, 0.0000, 0.0000, -0.3368),
+            Quaternion.new(0.9879, 0.0000, 0.0000, -0.1553), Quaternion.new(0.6478, 0.6107, -0.4271, 0.1579),
+            Quaternion.new(0.9512, 0.0000, 0.0000, -0.3084), Quaternion.new(0.9848, 0.0000, 0.0000, -0.1740),
+            Quaternion.new(0.9977, 0.0493, -0.0451, 0.0124), Quaternion.new(0.9738, 0.0000, 0.0000, -0.2275),
+            Quaternion.new(0.9939, 0.0000, 0.0000, -0.1101), Quaternion.new(0.9772, -0.0000, -0.2123, 0.0000),
+            Quaternion.new(1.0000, -0.0000, -0.0058, -0.0000), Quaternion.new(0.9945, 0.0000, 0.1045, 0.0000),
+            Quaternion.new(0.7071, 0.0000, 0.0000, -0.7071), Quaternion.new(-0.0792, 0.0879, -0.0839, 0.9894),
+            Quaternion.new(0.9949, 0.0002, 0.1010, -0.0019), Quaternion.new(0.9947, -0.0399, -0.0110, -0.0945),
+            Quaternion.new(0.7029, 0.0119, -0.7104, 0.0328), Quaternion.new(1.0000, -0.0000, -0.0004, 0.0000),
+            Quaternion.new(1.0000, 0.0000, -0.0000, 0.0000), Quaternion.new(-0.0000, 0.0000, 1.0000, 0.0000),
+            Quaternion.new(1.0000, 0.0000, 0.0000, 0.0000), Quaternion.new(1.0000, 0.0000, 0.0000, 0.0000),
+        },
+    },
+    cp_A000 = {
+        appear = { kind = "cp_A000", skel = "Character/ch/ch01/ch01.refskel", parts = {
+            { slot = "01", mesh = "Character/ch/ch01/0100/01/01/ch0100_01_01.mesh", mat = "Character/ch/ch01/0100/01/01/ch0100_01_01_00.mdf2" },
+            { slot = "02", mesh = "Character/ch/ch01/0100/02/01/ch0100_02_01.mesh", mat = "Character/ch/ch01/0100/02/01/ch0100_02_01_00.mdf2" },
+            { slot = "09", mesh = "Character/ch/ch01/0100/09/00/ch0100_09_00.mesh", mat = "Character/ch/ch01/0100/09/00/ch0100_09_00_00.mdf2" },
+            { slot = "10", mesh = "Character/ch/ch01/0100/10/00/ch0100_10_00.mesh", mat = "Character/ch/ch01/0100/10/00/ch0100_10_00_00.mdf2" },
+            { slot = "21", mesh = "Character/ch/ch01/0100/21/00/ch0100_21_00.mesh", mat = "Character/ch/ch01/0100/21/00/ch0100_21_00_00.mdf2" },
+            { slot = "40", mesh = "Character/ch/ch01/0100/40/01/ch0100_40_01.mesh", mat = "Character/ch/ch01/0100/40/01/ch0100_40_01_00.mdf2" },
+            { slot = "43", mesh = "Character/ch/ch01/0100/43/01/ch0100_43_01.mesh", mat = "Character/ch/ch01/0100/43/01/ch0100_43_01_00.mdf2" },
+            { slot = "45", mesh = "Character/ch/ch01/0100/45/00/ch0100_45_00.mesh", mat = "Character/ch/ch01/0100/45/00/ch0100_45_00_00.mdf2" },
+            { slot = "50", mesh = "Character/ch/ch01/0100/50/01/ch0100_50_01.mesh", mat = "Character/ch/ch01/0100/50/01/ch0100_50_01_00.mdf2" },
+        }, names = {
+            "root", "Hip", "R_Leg_Upper", "R_Leg_Lower", "R_Leg_Ankle", "R_Leg_Foot", "R_Leg_Toes", "R_Leg_ToesEnd",
+            "R_Prop_Hip_A", "R_HipWepChainA_0_0", "R_HipWepChainA_0_1", "C_Prop_Hip_B", "C_HipWepChainA_0_0",
+            "C_HipWepChainA_0_1", "C_Prop_Hip_A", "Spine_0", "Spine_1", "Spine_2", "R_Arm_Clavicle", "R_Arm_Upper",
+            "R_Arm_Lower", "R_Arm_Hand", "R_Hand_Palm", "R_Hand_PinkyF_1", "R_Hand_PinkyF_2", "R_Hand_PinkyF_3",
+            "R_Hand_RingF_1", "R_Hand_RingF_2", "R_Hand_RingF_3", "R_Wep", "R_Hand_ThumbF_1", "R_Hand_ThumbF_2",
+            "R_Hand_ThumbF_3", "R_Hand_MiddleF_1", "R_Hand_MiddleF_2", "R_Hand_MiddleF_3", "R_Hand_IndexF_1",
+            "R_Hand_IndexF_2", "R_Hand_IndexF_3", "L_Arm_Clavicle", "L_Arm_Upper", "L_Arm_Lower", "L_Arm_Hand",
+            "L_Hand_MiddleF_1", "L_Hand_MiddleF_2", "L_Hand_MiddleF_3", "L_Wep", "L_Hand_Palm", "L_Hand_RingF_1",
+            "L_Hand_RingF_2", "L_Hand_RingF_3", "L_Hand_PinkyF_1", "L_Hand_PinkyF_2", "L_Hand_PinkyF_3",
+            "L_Hand_ThumbF_1", "L_Hand_ThumbF_2", "L_Hand_ThumbF_3", "L_Hand_IndexF_1", "L_Hand_IndexF_2",
+            "L_Hand_IndexF_3", "Neck_0", "Neck_1", "Head_0", "C_Prop_Cam_A", "C_Prop_Spine2_A", "L_BackWepSec_0Offset",
+            "L_BackWepSec_0", "L_BackWepSec_1Offset", "L_BackWepSec_1", "L_BackWepSideChain_0", "L_BackWepChain_0",
+            "L_BackWepTwistChain_0", "L_Prop_BackWepOffset_A", "L_BackWepTwistChain_1", "L_BackWepChain_1",
+            "L_BackWepSideChain_1", "L_Leg_Upper", "L_Leg_Lower", "L_Leg_Ankle", "L_Leg_Foot", "L_Leg_Toes",
+            "L_Leg_ToesEnd", "C_Prop_Ground_A", "GroundAngle",
+        } },
+        root = Vector3f.new(0.0000, 0.0000, 0.0000),
+        hip = Vector3f.new(-0.0004, 0.9135, -0.0044),
+        j = {
+            Quaternion.new(1.0000, 0.0000, 0.0000, 0.0000), Quaternion.new(0.6988, -0.2652, -0.1243, 0.6525),
+            Quaternion.new(0.1216, 0.9743, -0.1795, 0.0598), Quaternion.new(0.9820, -0.0016, 0.1885, -0.0038),
+            Quaternion.new(0.9813, -0.0980, -0.0912, -0.1381), Quaternion.new(0.7065, -0.0072, -0.7066, -0.0383),
+            Quaternion.new(0.9999, 0.0000, -0.0060, 0.0000), Quaternion.new(1.0000, 0.0000, -0.0001, 0.0000),
+            Quaternion.new(0.6943, -0.0106, -0.0034, -0.7196), Quaternion.new(0.7945, 0.0685, -0.5997, -0.0666),
+            Quaternion.new(1.0000, -0.0001, 0.0000, 0.0000), Quaternion.new(-0.6963, 0.0158, -0.0024, 0.7176),
+            Quaternion.new(0.9947, 0.0000, 0.1024, -0.0004), Quaternion.new(1.0000, 0.0000, 0.0000, 0.0000),
+            Quaternion.new(0.7071, 0.0000, 0.0000, -0.7072), Quaternion.new(0.9995, -0.0173, -0.0134, -0.0203),
+            Quaternion.new(0.9977, -0.0305, -0.0587, -0.0084), Quaternion.new(0.9907, -0.0140, -0.1330, 0.0232),
+            Quaternion.new(0.0045, 0.6844, -0.7239, -0.0866), Quaternion.new(0.7738, -0.2248, -0.3317, -0.4905),
+            Quaternion.new(0.5279, 0.0000, -0.8493, 0.0000), Quaternion.new(0.8838, -0.0558, -0.0783, 0.4578),
+            Quaternion.new(0.9780, -0.1749, -0.0438, -0.1048), Quaternion.new(0.8120, -0.0033, 0.1967, -0.5495),
+            Quaternion.new(0.7626, 0.0000, 0.0000, -0.6469), Quaternion.new(0.8967, 0.0000, 0.0000, -0.4425),
+            Quaternion.new(0.8231, 0.0592, 0.2370, -0.5127), Quaternion.new(0.7761, 0.0000, 0.0000, -0.6306),
+            Quaternion.new(0.8337, 0.0000, 0.0000, -0.5522), Quaternion.new(0.6235, -0.6076, -0.3254, 0.3692),
+            Quaternion.new(0.4791, 0.7096, -0.5113, 0.0732), Quaternion.new(0.9442, 0.0000, 0.0000, -0.3293),
+            Quaternion.new(0.9977, 0.0000, 0.0000, -0.0676), Quaternion.new(0.7761, -0.0209, 0.0909, -0.6237),
+            Quaternion.new(0.7417, 0.0000, 0.0000, -0.6708), Quaternion.new(0.8784, 0.0000, 0.0000, -0.4779),
+            Quaternion.new(0.9472, 0.0638, -0.0837, -0.3028), Quaternion.new(0.9999, 0.0000, 0.0000, 0.0076),
+            Quaternion.new(0.9997, 0.0000, 0.0000, 0.0211), Quaternion.new(0.7159, -0.0650, -0.0760, -0.6911),
+            Quaternion.new(0.5916, -0.1806, -0.6734, -0.4050), Quaternion.new(0.7806, 0.0000, -0.6250, 0.0000),
+            Quaternion.new(0.8634, 0.2176, -0.1573, 0.4269), Quaternion.new(0.9168, -0.0302, 0.0348, -0.3966),
+            Quaternion.new(0.8473, 0.0000, 0.0000, -0.5311), Quaternion.new(0.9796, 0.0000, 0.0000, -0.2010),
+            Quaternion.new(0.9983, 0.0554, 0.0153, 0.0042), Quaternion.new(0.9777, -0.1696, -0.0694, -0.1026),
+            Quaternion.new(0.9307, 0.0454, 0.2415, -0.2709), Quaternion.new(0.8183, 0.0000, 0.0000, -0.5748),
+            Quaternion.new(0.9805, 0.0000, 0.0000, -0.1962), Quaternion.new(0.9280, 0.0089, 0.2630, -0.2637),
+            Quaternion.new(0.8459, 0.0000, 0.0000, -0.5333), Quaternion.new(0.9552, 0.0000, 0.0000, -0.2959),
+            Quaternion.new(0.7292, 0.5610, -0.3315, 0.2087), Quaternion.new(0.9365, 0.0000, 0.0000, -0.3507),
+            Quaternion.new(0.9957, 0.0000, 0.0000, -0.0924), Quaternion.new(0.9389, 0.0215, 0.0207, -0.3429),
+            Quaternion.new(0.9026, 0.0000, 0.0000, -0.4304), Quaternion.new(0.9618, 0.0000, 0.0000, -0.2737),
+            Quaternion.new(0.9558, 0.0302, -0.2905, -0.0318), Quaternion.new(0.9964, 0.0543, 0.0624, 0.0181),
+            Quaternion.new(0.9685, 0.1571, 0.1616, -0.1057), Quaternion.new(0.7071, 0.0000, 0.0000, -0.7072),
+            Quaternion.new(1.0000, 0.0000, 0.0000, 0.0000), Quaternion.new(0.7070, 0.0100, -0.0101, -0.7071),
+            Quaternion.new(1.0000, 0.0000, 0.0000, 0.0000), Quaternion.new(1.0000, 0.0000, 0.0000, 0.0000),
+            Quaternion.new(1.0000, 0.0000, 0.0000, 0.0000), Quaternion.new(0.9998, -0.0193, -0.0024, -0.0001),
+            Quaternion.new(0.9706, -0.0001, -0.0001, -0.2404), Quaternion.new(0.9984, -0.0001, -0.0560, 0.0000),
+            Quaternion.new(1.0000, 0.0000, 0.0000, 0.0000), Quaternion.new(1.0000, 0.0000, 0.0000, 0.0000),
+            Quaternion.new(1.0000, 0.0000, 0.0000, 0.0000), Quaternion.new(1.0000, 0.0000, 0.0000, 0.0000),
+            Quaternion.new(0.1648, -0.0572, -0.0098, -0.9847), Quaternion.new(0.9864, 0.0012, 0.1640, 0.0040),
+            Quaternion.new(0.9622, -0.2454, 0.0138, -0.1171), Quaternion.new(-0.7365, 0.0144, 0.6757, 0.0299),
+            Quaternion.new(0.9999, 0.0000, -0.0052, 0.0000), Quaternion.new(1.0000, -0.0001, 0.0000, 0.0000),
+            Quaternion.new(1.0000, 0.0000, 0.0000, 0.0000), Quaternion.new(1.0000, 0.0000, 0.0000, 0.0000),
+        },
+    },
+}
+
+local CHAR_CODE = { auto = 0, cp_A000 = 1, cp_A100 = 2 }
+local CODE_CHAR = { [0] = "auto", [1] = "cp_A000", [2] = "cp_A100" }
+local PERSP_CODE = { auto = 0, fps = 1, tps = 2 }
+local CODE_PERSP = { [0] = "auto", [1] = "fps", [2] = "tps" }
+
+local COOP_SELECT_TYPE = 8 -- ExtraGame spare slot from _SelectItemDataTable
+
+local lobby = {
+    open = false,
+    ui1010 = nil,
+    cam = nil,
+    saved_cam = nil,
+    slots = {},
+    scene_idx = 1,
+    friends = nil,
+    friends_t = 0,
+    last_send = 0,
+    last_key = "",
+    card_pos = {},
+    rows = {},
+    rows_sig = "",
+    orig_list = nil,
+    orig_count = 0,
+    last_nav_t = 0,
+    note = "",
+    note_until = 0,
+    lights = {},
+}
+ext.lobby = lobby
+
+local function disp_size()
+    local ok, s = pcall(imgui.get_display_size)
+    if ok and s and s.x > 0 then return s.x, s.y end
+    return 1920, 1080
+end
+
+local function char_title(kind)
+    if kind == "cp_A000" then return "LEON" end
+    if kind == "cp_A100" then return "GRACE" end
+    return "STORY"
+end
+
+local function char_short(kind)
+    if kind == "cp_A000" then return "Leon" end
+    if kind == "cp_A100" then return "Grace" end
+    return "Story"
+end
+
+local function persp_short(p)
+    if p == "fps" then return "First Person" end
+    if p == "tps" then return "Third Person" end
+    return "Story default"
+end
+
+local function lobby_msg()
+    local cc = CHAR_CODE[cfg.char_pref] or 0
+    local pc = PERSP_CODE[cfg.perspective] or 0
+    local r = (lobby.open or me.go ~= nil) and 1 or 0
+    return string.pack("<BBBB", MSG.LOBBY, cc, pc, r)
+end
+
+local function send_lobby_state(to)
+    if net == nil or ext.send_ctrl == nil then return end
+    local st = ext.session and ext.session.status or (net and net.status())
+    if st == nil or st.state ~= "in_lobby" then return end
+    ext.send_ctrl(lobby_msg(), to)
+    lobby.last_send = ext.now()
+    lobby.last_key = tostring(cfg.char_pref) .. "|" .. tostring(cfg.perspective) .. "|" .. tostring(lobby.open)
+end
+
+ext.lobby_announce = function(to)
+    send_lobby_state(to)
+end
+
+ext.lobby_ctrl = function(from, _, data)
+    if #data < 4 then return end
+    local _, cc, pc, r = string.unpack("<BBBB", data)
+    local p = ext.peers and ext.peers[from]
+    if p == nil then return end
+    p.lobby = {
+        char = CODE_CHAR[cc] or "auto",
+        persp = CODE_PERSP[pc] or "auto",
+        ready = r == 1,
+        t = ext.now(),
+    }
+end
+
+local function remote_lobby_partners()
+    local st = ext.session and ext.session.status or (net and net.status())
+    if st == nil or st.state ~= "in_lobby" then return {} end
+    local out = {}
+    for _, m in ipairs(st.members or {}) do
+        if m.id ~= st.me then
+            out[#out + 1] = { m = m, peer = ext.peers and ext.peers[m.id] or nil }
+        end
+    end
+    table.sort(out, function(a, b)
+        local ha = (st.owner and a.m.id == st.owner) and 0 or 1
+        local hb = (st.owner and b.m.id == st.owner) and 0 or 1
+        if ha ~= hb then return ha < hb end
+        return tostring(a.m.id) < tostring(b.m.id)
+    end)
+    return out
+end
+
+local function cur_scene()
+    local sm = sdk.get_native_singleton("via.SceneManager")
+    local td = sdk.find_type_definition("via.SceneManager")
+    return sm and td and sdk.call_native_func(sm, td, "get_CurrentScene") or nil
+end
+
+local function find_diorama()
+    local scene = cur_scene()
+    local dt = sdk.typeof("app.TitleDioramaControllerV2")
+    local list = scene and dt and scene:call("findComponents(System.Type)", dt)
+    local all = list and elements(list) or {}
+    return all[1]
+end
+
+local function find_ui1010()
+    if lobby.ui1010 then
+        local ok, v = pcall(lobby.ui1010.call, lobby.ui1010, "get_Valid")
+        if ok and v then return lobby.ui1010 end
+        lobby.ui1010 = nil
+    end
+    local scene = cur_scene()
+    local dt = sdk.typeof("app.UI1010GuiBehavior")
+    local list = scene and dt and scene:call("findComponents(System.Type)", dt)
+    local ui = list and elements(list)[1] or nil
+    if ui then lobby.ui1010 = ui end
+    return ui
+end
+
+local function find_ui0400()
+    local scene = cur_scene()
+    local dt = sdk.typeof("app.UI0400GuiBehavior")
+    local list = scene and dt and scene:call("findComponents(System.Type)", dt)
+    return list and elements(list)[1] or nil
+end
+
+local empty_guid = nil
+local function get_empty_guid()
+    if empty_guid == nil then
+        local gt = sdk.find_type_definition("System.Guid")
+        if gt then empty_guid = ValueType.new(gt) end
+    end
+    return empty_guid
+end
+
+local function set_guide_desc(txt)
+    local u4 = find_ui0400()
+    if u4 == nil then return end
+    pcall(function()
+        local dt = u4:get_field("_DescriptionText")
+        if dt then
+            local eg = get_empty_guid()
+            if eg then pcall(dt.call, dt, "set_MessageId", eg) end
+            pcall(dt.call, dt, "set_Message", txt or "")
+        end
+    end)
+end
+
+local function set_item_text(row_ctrl, txt, dim, hide_new)
+    if row_ctrl == nil then return end
+    local c = row_ctrl:call("get_Child")
+    while c do
+        local nm = c:call("get_Name")
+        if nm == "m_name" then
+            local eg = get_empty_guid()
+            if eg then pcall(c.call, c, "set_MessageId", eg) end
+            pcall(c.call, c, "set_Message", txt or "")
+            if dim ~= nil then
+                pcall(c.call, c, "set_Alpha", dim and 0.45 or 1.0)
+            end
+        elseif hide_new and nm == "newicon" then
+            pcall(c.call, c, "set_Visible", false)
+        end
+        c = c:call("get_Next")
+    end
+end
+
+local function destroy_slot(slot)
+    if slot and slot.pup then
+        pcall(slot.pup.destroy, slot.pup)
+    end
+    return nil
+end
+
+local function destroy_stage_lights()
+    for i, go in ipairs(lobby.lights or {}) do
+        pcall(go.call, go, "destroy", go)
+        lobby.lights[i] = nil
+    end
+end
+
+local function make_stage_light(name, pos, intensity, range)
+    local go_td = sdk.find_type_definition("via.GameObject")
+    local t_pl = sdk.typeof("via.render.PointLight")
+    if not (go_td and t_pl) then return nil end
+    local go = sdk.call_native_func(nil, go_td, "create(System.String)", name)
+    if go == nil then return nil end
+    local pl = go:call("createComponent(System.Type)", t_pl)
+    if pl == nil then
+        pcall(go.call, go, "destroy", go)
+        return nil
+    end
+    local tr = go:call("get_Transform")
+    if tr then pcall(tr.call, tr, "set_Position", pos) end
+    pcall(pl.call, pl, "set_Enabled", true)
+    pcall(pl.call, pl, "set_Intensity", intensity)
+    pcall(pl.call, pl, "set_Radius", 0.25)
+    pcall(pl.call, pl, "set_ReferenceEffectiveRange", range)
+    pcall(pl.call, pl, "set_InfluenceRadiusTail", range)
+    pcall(pl.call, pl, "set_ShadowEnable", false)
+    return go
+end
+
+local function ensure_stage_lights()
+    if #lobby.lights > 0 then
+        local ok, valid = pcall(lobby.lights[1].call, lobby.lights[1], "get_Valid")
+        if ok and valid then return end
+        destroy_stage_lights()
+    end
+    local k = make_stage_light("re9coop_lobby_key", Vector3f.new(8.60, 2.20, -0.25), 2800.0, 11.0)
+    local f = make_stage_light("re9coop_lobby_fill", Vector3f.new(5.20, 2.30, -0.45), 1400.0, 9.0)
+    if k then lobby.lights[#lobby.lights + 1] = k end
+    if f then lobby.lights[#lobby.lights + 1] = f end
+end
+
+local function clear_diorama()
+    for i = 1, (ext.MAX_PLAYERS or 4) do
+        lobby.slots[i] = destroy_slot(lobby.slots[i])
+    end
+    lobby.card_pos = {}
+    destroy_stage_lights()
+    if lobby.cam and lobby.saved_cam then
+        pcall(function()
+            local tr = lobby.cam:call("get_GameObject"):call("get_Transform")
+            tr:call("set_Position", lobby.saved_cam.pos)
+            tr:call("set_Rotation", lobby.saved_cam.rot)
+            if lobby.saved_cam.vert ~= nil then
+                pcall(lobby.cam.call, lobby.cam, "set_VerticalEnable", lobby.saved_cam.vert)
+            end
+            lobby.cam:call("set_FOV", lobby.saved_cam.fov)
+        end)
+    end
+    lobby.cam, lobby.saved_cam, lobby.dof, lobby.mb = nil, nil, nil, nil
+end
+
+local function apply_diorama_scene(idx)
+    local dc = find_diorama()
+    if dc == nil then return end
+    pcall(function()
+        local sp = idx == 2
+        local def = dc:get_field("_DefaultTitleResourceFolderObjs")
+        local spec = dc:get_field("_SpecialTitleResourceFolderObjs")
+        local sw0 = dc:get_field("_SwitchEnableObjs_Camera0")
+        local sw1 = dc:get_field("_SwitchEnableObjs_Camera1")
+        if def then pcall(dc.call, dc, "setEnableGameObjectRefs(via.GameObjectRef[], System.Boolean)", def, not sp) end
+        if spec then pcall(dc.call, dc, "setEnableGameObjectRefs(via.GameObjectRef[], System.Boolean)", spec, sp) end
+        if sw0 then pcall(dc.call, dc, "setEnableGameObjectRefs(via.GameObjectRef[], System.Boolean)", sw0, not sp) end
+        if sw1 then pcall(dc.call, dc, "setEnableGameObjectRefs(via.GameObjectRef[], System.Boolean)", sw1, sp) end
+    end)
+end
+
+local function cycle_char(dir)
+    local order = { "auto", "cp_A100", "cp_A000" }
+    local idx = 1
+    for i, v in ipairs(order) do
+        if cfg.char_pref == v then idx = i break end
+    end
+    idx = ((idx - 1 + dir) % #order) + 1
+    cfg.char_pref = order[idx]
+    ext.save_cfg()
+    send_lobby_state()
+end
+
+local function cycle_persp(dir)
+    local order = { "auto", "tps", "fps" }
+    local idx = 1
+    for i, v in ipairs(order) do
+        if cfg.perspective == v then idx = i break end
+    end
+    idx = ((idx - 1 + dir) % #order) + 1
+    cfg.perspective = order[idx]
+    ext.save_cfg()
+    send_lobby_state()
+end
+
+local function set_note(txt)
+    lobby.note = txt
+    lobby.note_until = ext.now() + 4.0
+end
+
+local function build_lobby_rows()
+    local rows = {}
+    local st = ext.session and ext.session.status or (net and net.status())
+    local in_l = st and st.state == "in_lobby"
+    local is_host = in_l and st.is_host
+    local t_now = ext.now()
+    if t_now < (lobby.note_until or 0) and lobby.note ~= "" then
+        -- surface note in description bar as well
+    end
+
+    if net == nil then
+        rows[#rows + 1] = {
+            id = "err",
+            label = "re9coop_net.dll missing",
+            desc = "Place re9coop_net.dll into reframework/plugins.",
+            dim = true,
+            action = function() end,
+        }
+    elseif not in_l then
+        if st and (st.state == "creating" or st.state == "joining") then
+            rows[#rows + 1] = {
+                id = "conn",
+                label = "Connecting to Steam Lobby...",
+                desc = "Please wait while Steam creates or joins the lobby.",
+                dim = true,
+                action = function() end,
+            }
+        else
+            rows[#rows + 1] = {
+                id = "host",
+                label = "Start a Session",
+                desc = "Host a new Steam co-op lobby for up to 4 players.",
+                action = function()
+                    if ext.session then ext.session.left, ext.session.rj = false, nil end
+                    net.host(ext.MAX_PLAYERS or 4, cfg.public_lobby and 2 or 1)
+                end,
+            }
+            if lobby.friends == nil or t_now - lobby.friends_t > 6 then
+                lobby.friends = net.friends()
+                lobby.friends_t = t_now
+            end
+            local any_friend = false
+            for _, f in ipairs(lobby.friends or {}) do
+                if f.lobby ~= "" then
+                    any_friend = true
+                    local fid, fname = f.lobby, f.name
+                    rows[#rows + 1] = {
+                        id = "jf_" .. tostring(f.id),
+                        label = "Join Friend: " .. fname,
+                        desc = "Join " .. fname .. "'s open co-op lobby.",
+                        action = function()
+                            if ext.session then ext.session.left, ext.session.rj = false, nil end
+                            net.join(fid)
+                        end,
+                    }
+                end
+            end
+            if not any_friend then
+                rows[#rows + 1] = {
+                    id = "friends_refresh",
+                    label = "Friends (Refresh)",
+                    desc = "No Steam friends hosting right now. Click to refresh.",
+                    action = function()
+                        lobby.friends = net.friends()
+                        lobby.friends_t = ext.now()
+                        set_note("Refreshed Steam friends list (" .. tostring(#(lobby.friends or {})) .. " playing RE9)")
+                    end,
+                }
+            end
+            rows[#rows + 1] = {
+                id = "join_clip",
+                label = "Join by Clipboard ID",
+                desc = "Copy a friend's Lobby ID first, then click here to join immediately.",
+                action = function()
+                    local clip_fn = (imgui and imgui.get_clipboard) or sdk.get_clipboard
+                    local ok, clip = pcall(clip_fn)
+                    local cid = ok and type(clip) == "string" and clip:match("^%s*(%d+)%s*$") or nil
+                    if cid and cid ~= "" then
+                        if ext.session then ext.session.left, ext.session.rj = false, nil end
+                        net.join(cid)
+                        set_note("Joining lobby " .. cid .. "...")
+                    else
+                        set_note("Clipboard has no numeric Lobby ID (paste it or join a Steam friend)")
+                    end
+                end,
+            }
+        end
+    elseif is_host then
+        local has_save = ext.has_own_save and ext.has_own_save()
+        if has_save then
+            rows[#rows + 1] = {
+                id = "continue",
+                label = "Continue Last Save",
+                desc = "Load your latest save right into co-op with your lobby.",
+                action = function() lobby.launch_continue() end,
+            }
+        end
+        rows[#rows + 1] = {
+            id = "load",
+            label = "Load Save...",
+            desc = "Choose any saved slot to start your co-op session.",
+            action = function() lobby.launch_load() end,
+        }
+        rows[#rows + 1] = {
+            id = "newgame",
+            label = "New Game",
+            desc = "Start a brand new campaign co-op run from the beginning.",
+            action = function() lobby.launch_new() end,
+        }
+        rows[#rows + 1] = {
+            id = "invite",
+            label = "Invite Steam Friends",
+            desc = "Open Steam Overlay to invite a friend directly into this session.",
+            action = function()
+                net.invite()
+                set_note("Opened Steam friend invite overlay")
+            end,
+        }
+        rows[#rows + 1] = {
+            id = "copy_id",
+            label = "Copy Lobby ID (" .. tostring(st.lobby) .. ")",
+            desc = "Copy Lobby ID " .. tostring(st.lobby) .. " to clipboard so a friend can join.",
+            action = function()
+                sdk.copy_to_clipboard(tostring(st.lobby))
+                ext.say("lobby ID %s copied", tostring(st.lobby))
+                set_note("Copied Lobby ID " .. tostring(st.lobby))
+            end,
+        }
+    else
+        local ph = ext.fresh and ext.fresh.phase or nil
+        local status_label = ph == "await_world" and (ext.fresh and ext.fresh.parts
+                and string.format("Syncing World (%d%%)...", ext.fresh.parts.got * 100 // math.max(1, ext.fresh.parts.total))
+                or "Syncing World...")
+            or ph == "loading_world" and "Loading Host World..."
+            or ph == "starting" and "Starting Co-op..."
+            or "Ready (Waiting for Host)"
+        rows[#rows + 1] = {
+            id = "guest_status",
+            label = status_label,
+            desc = "Waiting for the host to launch Continue, Load Game, or New Game.",
+            dim = false,
+            action = function() end,
+        }
+        rows[#rows + 1] = {
+            id = "copy_id",
+            label = "Copy Lobby ID (" .. tostring(st.lobby) .. ")",
+            desc = "Copy Lobby ID " .. tostring(st.lobby) .. " to clipboard.",
+            action = function()
+                sdk.copy_to_clipboard(tostring(st.lobby))
+                set_note("Copied Lobby ID " .. tostring(st.lobby))
+            end,
+        }
+    end
+
+    rows[#rows + 1] = {
+        id = "char",
+        label = "Character: " .. (cfg.char_pref == "auto" and "Story Default" or char_short(cfg.char_pref)),
+        desc = "Press Left/Right or Confirm to pick Story Default, Grace, or Leon.",
+        action = function() cycle_char(1) end,
+        step = function(d) cycle_char(d) end,
+    }
+    rows[#rows + 1] = {
+        id = "persp",
+        label = "Control Mode: " .. persp_short(cfg.perspective),
+        desc = "Press Left/Right or Confirm to set Story, Third Person, or First Person.",
+        action = function() cycle_persp(1) end,
+        step = function(d) cycle_persp(d) end,
+    }
+    if not in_l or is_host then
+        rows[#rows + 1] = {
+            id = "pub",
+            label = "Lobby Privacy: " .. (cfg.public_lobby and "Public ID" or "Friends Only"),
+            desc = "Toggle whether anyone with the Lobby ID can join or only Steam friends.",
+            action = function()
+                cfg.public_lobby = not cfg.public_lobby
+                ext.save_cfg()
+            end,
+            step = function(_)
+                cfg.public_lobby = not cfg.public_lobby
+                ext.save_cfg()
+            end,
+        }
+    end
+    rows[#rows + 1] = {
+        id = "scene",
+        label = "Scene: " .. (lobby.scene_idx == 2 and "Alternate View" or "Default Studio"),
+        desc = "Switch the 3D title lobby camera angle & background preset.",
+        action = function()
+            lobby.scene_idx = lobby.scene_idx == 1 and 2 or 1
+            apply_diorama_scene(lobby.scene_idx)
+        end,
+        step = function(_)
+            lobby.scene_idx = lobby.scene_idx == 1 and 2 or 1
+            apply_diorama_scene(lobby.scene_idx)
+        end,
+    }
+    if in_l then
+        rows[#rows + 1] = {
+            id = "leave",
+            label = "Leave Lobby",
+            desc = "Disconnect from the current co-op session and return to Title Menu.",
+            action = function()
+                if ext.leave_session then ext.leave_session() end
+                lobby.exit(false)
+            end,
+        }
+    end
+    rows[#rows + 1] = {
+        id = "back",
+        label = "Back",
+        desc = "Return to the main title menu (keeps any active lobby open in the background).",
+        action = function() lobby.exit(false) end,
+    }
+    return rows
+end
+
+local function unlock_ui1010_input(ui)
+    local h = ui and ui:get_field("_ScrollListHelper")
+    if h == nil then return end
+    pcall(h.call, h, "setInputEnable(System.Boolean, System.Boolean)", true, true)
+    local sl = h:get_field("_ScrollList")
+    if sl then pcall(sl.call, sl, "set_Interactive", true) end
+end
+
+local function call_update_items(ui, vals, focus_idx)
+    if ui == nil or #vals == 0 then return false end
+    local t_st = sdk.typeof("app.GuiTitleSelectType")
+    if t_st == nil then return false end
+    local arr = sdk.create_managed_array(t_st, #vals):add_ref()
+    for i, v in ipairs(vals) do
+        arr[i - 1] = v
+    end
+    lobby.active_arr = arr
+    lobby.internal_upd = true
+    local ok = pcall(ui.call, ui, "updateItems(app.GuiTitleSelectType[], app.GuiTitleSelectType, System.Boolean)", arr, 0, false)
+    lobby.internal_upd = false
+    if ok and focus_idx ~= nil then
+        local h = ui:get_field("_ScrollListHelper")
+        if h then
+            local cl = math.max(0, math.min(#vals - 1, focus_idx))
+            pcall(h.call, h, "setSelectItemIndex(System.Int32)", cl)
+        end
+    end
+    unlock_ui1010_input(ui)
+    return ok
+end
+
+local function ui1010_ready(ui)
+    if ui == nil or me.go ~= nil then return false end
+    if not (ext.title_controller and ext.title_controller() ~= nil) then return false end
+    local ok_act, is_act = pcall(ui.call, ui, "get_IsActive")
+    if not (ok_act and is_act) then return false end
+    return true
+end
+
+local function apply_ui1010_labels(ui)
+    if ui == nil then return end
+    local h = ui:get_field("_ScrollListHelper")
+    local sl = h and h:get_field("_ScrollList")
+    if sl == nil then return end
+    local s_arr = elements(sl:call("get_ItemInstTbl")) or {}
+    if lobby.open then
+        local rows = lobby.rows or {}
+        for _, si in ipairs(s_arr) do
+            local ok_i, idx = pcall(si.call, si, "get_ListIndex")
+            local r = ok_i and idx ~= nil and rows[idx + 1] or nil
+            if r then
+                set_item_text(si, r.label, r.dim, true)
+            end
+        end
+    elseif cfg.title_coop_menu and lobby.coop_idx ~= nil then
+        for _, si in ipairs(s_arr) do
+            local ok_i, idx = pcall(si.call, si, "get_ListIndex")
+            if ok_i and idx == lobby.coop_idx then
+                set_item_text(si, "Co-op", false, true)
+            end
+        end
+    end
+end
+
+local function sync_ui1010_list(ui)
+    if not ui1010_ready(ui) then return end
+    local h = ui:get_field("_ScrollListHelper")
+    local sl = h and h:get_field("_ScrollList")
+    if h == nil or sl == nil then return end
+
+    if lobby.open then
+        local rows = build_lobby_rows()
+        lobby.rows = rows
+        local parts = {}
+        for i, r in ipairs(rows) do parts[i] = r.id .. "=" .. r.label end
+        local sig = table.concat(parts, "|")
+        local cur_cnt = sl:call("get_ItemCount")
+        if cur_cnt ~= #rows and #rows > 0 then
+            local prev_idx = 0
+            pcall(function() prev_idx = h:call("get_SelectItemIndex") end)
+            local vals = {}
+            for i = 1, #rows do vals[i] = 0 end
+            call_update_items(ui, vals, prev_idx or 0)
+        end
+        lobby.rows_sig = sig
+        apply_ui1010_labels(ui)
+        unlock_ui1010_input(ui)
+        local cur_idx = 0
+        pcall(function() cur_idx = h:call("get_SelectItemIndex") end)
+        local r = rows[(cur_idx or 0) + 1]
+        local dtxt = r and r.desc or ""
+        if ext.now() < (lobby.note_until or 0) and lobby.note ~= "" then
+            dtxt = lobby.note
+        end
+        set_guide_desc(dtxt)
+        return
+    end
+
+    -- Main Title Menu mode: insert our NEW "Co-op" row right before Exit, keeping Store intact
+    local cur_list = ui:get_field("_SelectItemDataList")
+    local cur_arr = cur_list and elements(cur_list) or nil
+    if cur_arr == nil or #cur_arr == 0 then return end
+    if lobby.orig_types == nil and not lobby.menu_patched then
+        local ot = {}
+        for i, d in ipairs(cur_arr) do
+            ot[i] = d:get_field("_SelectType") or 0
+        end
+        lobby.orig_types = ot
+        lobby.orig_count = #ot
+    end
+
+    if cfg.title_coop_menu then
+        if not lobby.menu_patched and lobby.orig_types and #lobby.orig_types >= 2 then
+            local vals = {}
+            local n = #lobby.orig_types
+            for i = 1, n - 1 do vals[i] = lobby.orig_types[i] end
+            vals[n] = 0
+            vals[n + 1] = lobby.orig_types[n]
+            lobby.coop_idx = n - 1
+            lobby.menu_patched = true
+            call_update_items(ui, vals, nil)
+        end
+        apply_ui1010_labels(ui)
+        local cur_idx = -1
+        pcall(function() cur_idx = h:call("get_SelectItemIndex") end)
+        if lobby.coop_idx ~= nil and cur_idx == lobby.coop_idx then
+            set_guide_desc("Play Resident Evil Requiem online co-op with a friend.")
+        end
+    elseif lobby.menu_patched and lobby.orig_types then
+        lobby.menu_patched = false
+        lobby.coop_idx = nil
+        call_update_items(ui, lobby.orig_types, nil)
+    end
+end
+
+function lobby.exit(for_launch)
+    if not lobby.open then
+        if next(lobby.slots) ~= nil then clear_diorama() end
+        return
+    end
+    lobby.open = false
+    lobby.rows = {}
+    lobby.rows_sig = ""
+    clear_diorama()
+    apply_diorama_scene(1)
+    if not for_launch or me.go == nil then
+        local ui = find_ui1010()
+        if ui and lobby.orig_types then
+            lobby.menu_patched = false
+            sync_ui1010_list(ui)
+            if lobby.coop_idx ~= nil then
+                local h = ui:get_field("_ScrollListHelper")
+                if h then pcall(h.call, h, "setSelectItemIndex(System.Int32)", lobby.coop_idx) end
+            end
+            unlock_ui1010_input(ui)
+        end
+    else
+        lobby.ui1010 = nil
+    end
+    send_lobby_state()
+end
+ext.lobby_close = lobby.exit
+
+function lobby.enter(ui)
+    if me.go ~= nil then return false end
+    if ui then lobby.ui1010 = ui end
+    if lobby.open then return true end
+    clear_diorama()
+    lobby.open = true
+    lobby.rows = {}
+    lobby.rows_sig = ""
+    lobby.friends = nil
+    lobby.friends_t = 0
+    local u = find_ui1010()
+    if u then
+        sync_ui1010_list(u)
+        local h = u:get_field("_ScrollListHelper")
+        if h then pcall(h.call, h, "setSelectItemIndex(System.Int32)", 0) end
+    end
+    send_lobby_state()
+    return true
+end
+
+function lobby.launch_continue()
+    local tfc = ext.title_controller and ext.title_controller()
+    if tfc == nil then return false end
+    lobby.exit(true)
+    pcall(tfc.call, tfc, "onContinue")
+    return true
+end
+
+function lobby.launch_load()
+    local tfc = ext.title_controller and ext.title_controller()
+    if tfc == nil then return false end
+    lobby.exit(false)
+    pcall(tfc.call, tfc, "onLoadGame")
+    return true
+end
+
+function lobby.launch_new()
+    local tfc = ext.title_controller and ext.title_controller()
+    if tfc == nil then return false end
+    lobby.exit(false)
+    pcall(tfc.call, tfc, "onNewGame")
+    return true
+end
+
+local function find_joint_idx(appear, name)
+    for i, nm in ipairs(appear.names or {}) do
+        if nm == name then return i end
+    end
+    return nil
+end
+
+local function ensure_slot(idx, tag, kind)
+    local slot = lobby.slots[idx]
+    if slot and slot.kind == kind then return slot end
+    destroy_slot(slot)
+    local spec = IDLE_PRESETS[kind] or IDLE_PRESETS.cp_A100
+    local pup = ext.Puppet.new(tag, spec.appear)
+    slot = {
+        kind = spec.appear.kind,
+        spec = spec,
+        pup = pup,
+        j = {},
+        spine_idx = find_joint_idx(spec.appear, "Spine_1"),
+        head_idx = find_joint_idx(spec.appear, "Head_0"),
+    }
+    for i, q in ipairs(spec.j) do slot.j[i] = q end
+    lobby.slots[idx] = slot
+    return slot
+end
+
+local function yaw_quat(dx, dz)
+    local a = math.atan(dx, dz) * 0.5
+    return Quaternion.new(math.cos(a), 0, math.sin(a), 0)
+end
+
+local function camera_basis(dc, apply_cam)
+    local mcam = dc:get_field("_MainCamera")
+    if mcam == nil then return nil end
+    if lobby.cam == nil then
+        lobby.cam = mcam
+        local cgo = mcam:call("get_GameObject")
+        local tr = cgo:call("get_Transform")
+        local ok_v, vv = pcall(mcam.call, mcam, "get_VerticalEnable")
+        lobby.saved_cam = {
+            pos = tr:call("get_Position"),
+            rot = tr:call("get_Rotation"),
+            fov = mcam:call("get_FOV"),
+            vert = ok_v and vv or nil,
+        }
+        lobby.dof = cgo:call("getComponent(System.Type)", sdk.typeof("via.render.DepthOfField"))
+        lobby.mb = cgo:call("getComponent(System.Type)", sdk.typeof("via.render.MotionBlur"))
+    end
+    -- Dedicated open studio stage bay (separate from the main menu desk diorama at x=12..14)
+    local cpos = Vector3f.new(10.55, 1.15, 0.30)
+    local look = Vector3f.new(-1, 0, 0)
+    local fov = 54.0
+    if lobby.scene_idx == 2 then
+        cpos = Vector3f.new(10.10, 1.24, 1.35)
+        look = Vector3f.new(6.60 - cpos.x, 0, -0.22 - cpos.z):normalized()
+        fov = 52.0
+    end
+    local q_cam = yaw_quat(-look.x, -look.z)
+    if apply_cam ~= false then
+        local mtr = lobby.cam:call("get_GameObject"):call("get_Transform")
+        mtr:call("set_Position", cpos)
+        mtr:call("set_Rotation", q_cam)
+        pcall(lobby.cam.call, lobby.cam, "set_VerticalEnable", true)
+        lobby.cam:call("set_FOV", fov)
+        if lobby.dof then pcall(lobby.dof.call, lobby.dof, "set_Enabled", false) end
+        if lobby.mb then pcall(lobby.mb.call, lobby.mb, "set_Enabled", false) end
+    end
+    local q_char = yaw_quat(1, 0) -- face +X straight toward the dedicated stage camera
+    return cpos, look, q_char
+end
+
+ext.lobby_late = function()
+    if not lobby.open or me.go ~= nil then return end
+    local dc = find_diorama()
+    if dc then pcall(camera_basis, dc, true) end
+end
+
+local function drive_slot(slot, pos, q_char, t_now, phase)
+    if slot == nil or slot.pup == nil then return end
+    slot.pup:build_step()
+    if slot.pup.state ~= "ready" then return end
+    local spec = slot.spec
+    local w = math.sin(t_now * 2.1 + phase)
+    if slot.spine_idx then
+        local b = 0.008 * w
+        slot.j[slot.spine_idx] = spec.j[slot.spine_idx] * Quaternion.new(math.cos(b), math.sin(b), 0, 0)
+    end
+    if slot.head_idx then
+        local h = -0.005 * w
+        slot.j[slot.head_idx] = spec.j[slot.head_idx] * Quaternion.new(math.cos(h), math.sin(h), 0, 0)
+    end
+    local hip = Vector3f.new(spec.hip.x, spec.hip.y + 0.003 * w, spec.hip.z)
+    local pose = { j = slot.j, root = spec.root, hip = hip }
+    slot.pup:apply(pos, q_char, pose, pose, 0)
+    slot.pup:set_visible(true)
+end
+
+ext.lobby_tick = function(t_now)
+    if me.go ~= nil then
+        if lobby.open then lobby.exit(true) end
+        return
+    end
+    local ui = find_ui1010()
+    if ui then sync_ui1010_list(ui) end
+    if not lobby.open then return end
+    if ext.fresh and (ext.fresh.phase == "loading_world" or ext.fresh.phase == "starting") then
+        lobby.exit(true)
+        return
+    end
+    -- Handle Left/Right stepping directly inside native UI1010 rows
+    if ui and t_now >= lobby.last_nav_t and _G.reframework then
+        local okl, kl = pcall(function() return _G.reframework:is_key_down(0x25) or _G.reframework:is_key_down(0x41) end)
+        local okr, kr = pcall(function() return _G.reframework:is_key_down(0x27) or _G.reframework:is_key_down(0x44) end)
+        local dir = (okr and kr) and 1 or ((okl and kl) and -1 or 0)
+        if dir ~= 0 then
+            lobby.last_nav_t = t_now + 0.22
+            local h = ui:get_field("_ScrollListHelper")
+            local cur_idx = h and h:call("get_SelectItemIndex") or 0
+            local r = lobby.rows[(cur_idx or 0) + 1]
+            if r and r.step then
+                pcall(ui.call, ui, "triggerGuiSound", 0x9E75334F)
+                r.step(dir)
+                sync_ui1010_list(ui)
+            end
+        end
+    end
+
+    local key = tostring(cfg.char_pref) .. "|" .. tostring(cfg.perspective) .. "|" .. tostring(lobby.open)
+    if key ~= lobby.last_key or t_now - lobby.last_send >= 2.0 then
+        send_lobby_state()
+    end
+    local dc = find_diorama()
+    if dc == nil then return end
+    local cpos, _, q_char = camera_basis(dc, true)
+    if cpos == nil then return end
+    ensure_stage_lights()
+    local max_p = ext.MAX_PLAYERS or 4
+    local slot_pos = {
+        Vector3f.new(6.65, 0.0, 0.62),
+        Vector3f.new(6.62, 0.0, 0.04),
+        Vector3f.new(6.59, 0.0, -0.54),
+        Vector3f.new(6.56, 0.0, -1.12),
+    }
+    local p1_kind = cfg.char_pref == "cp_A000" and "cp_A000" or "cp_A100"
+    local p1_pos = slot_pos[1]
+    local s1 = ensure_slot(1, "lobby_p1", p1_kind)
+    drive_slot(s1, p1_pos, q_char, t_now, 0.0)
+    lobby.card_pos[1] = p1_pos + Vector3f.new(0, 1.85, 0)
+
+    local remotes = remote_lobby_partners()
+    for i = 2, max_p do
+        local pos = slot_pos[i]
+        lobby.card_pos[i] = pos + Vector3f.new(0, 1.85, 0)
+        local rp = remotes[i - 1]
+        if rp then
+            local lc = rp.peer and rp.peer.lobby and rp.peer.lobby.char or "auto"
+            local def_k = (i % 2 == 0) and (p1_kind == "cp_A100" and "cp_A000" or "cp_A100") or p1_kind
+            local pk = (lc == "cp_A000" or lc == "cp_A100") and lc or def_k
+            local slot = ensure_slot(i, "lobby_p" .. tostring(i), pk)
+            drive_slot(slot, pos, q_char, t_now, (i - 1) * 1.1)
+        else
+            lobby.slots[i] = destroy_slot(lobby.slots[i])
+        end
+    end
+end
+
+local function draw_card_at(wpos, top_line, sub_line, accent_col, active)
+    local sp = wpos and draw.world_to_screen(wpos)
+    if sp == nil then return end
+    local w = math.max(#top_line, #sub_line) * 7.2 + 16
+    w = math.max(150, math.min(280, w))
+    local x = sp.x - w * 0.5
+    local y = sp.y - 40
+    pcall(draw.filled_rect, x, y, w, 38, 0x640D0E12)
+    pcall(draw.filled_rect, x, y + 18, w, 1, active and accent_col or 0xAA707684)
+    draw.text(top_line, sp.x - #top_line * 3.5, y + 2, accent_col)
+    draw.text(sub_line, sp.x - #sub_line * 3.5, y + 22, active and 0xFFF2ECE4 or 0xFFB0B4BE)
+end
+
+ext.lobby_draw = function()
+    if not lobby.open or me.go ~= nil then return end
+    local max_p = ext.MAX_PLAYERS or 4
+    local st = ext.session and ext.session.status or (net and net.status())
+    local in_l = st and st.state == "in_lobby"
+    local is_host = in_l and st.is_host
+    local my_name = net and net.my_name() or "You"
+    local p1_kind = cfg.char_pref == "cp_A000" and "cp_A000" or "cp_A100"
+    local s1 = lobby.slots[1]
+    local h1 = s1 and s1.pup and s1.pup.state == "ready" and s1.pup:head_position()
+    local pos1 = h1 and (h1 + Vector3f.new(0, 0.28, 0)) or lobby.card_pos[1]
+    local role1 = cfg.char_pref == "auto" and "GRACE" or char_title(p1_kind)
+    local tag1 = my_name .. (is_host and " (host)" or " (you)")
+    draw_card_at(pos1, role1, tag1, 0xFFEAEAEA, true)
+
+    local remotes = remote_lobby_partners()
+    for i = 2, max_p do
+        local rp = remotes[i - 1]
+        local slot = lobby.slots[i]
+        local head = slot and slot.pup and slot.pup.state == "ready" and slot.pup:head_position()
+        local pos = head and (head + Vector3f.new(0, 0.28, 0)) or lobby.card_pos[i]
+        if rp then
+            local peer = rp.peer
+            local lc = peer and peer.lobby and peer.lobby.char or "auto"
+            local role = lc == "auto" and char_title(slot and slot.kind or "cp_A000") or char_title(lc)
+            local pname = (rp.m.name and rp.m.name ~= "") and rp.m.name or tostring(rp.m.id)
+            local p_host = in_l and st.owner and rp.m.id == st.owner
+            local rtxt = p_host and " (Host)" or ((peer and peer.lobby and peer.lobby.ready) and " (Ready)" or "")
+            draw_card_at(pos, role, pname .. rtxt, 0xFFEAEAEA, true)
+        elseif i == #remotes + 2 then
+            local occ = 1 + #remotes
+            local label = (i % 2 == 0) and "LEON" or "GRACE"
+            draw_card_at(pos, label, string.format("Waiting (%d/%d)...", occ, max_p), 0xFFA0A4AC, false)
+        end
+    end
+end
+
+ext.hud_draw = function()
+    if me.go == nil or not cfg.partner_hud then return end
+    if in_cutscene and in_cutscene() then return end
+    local remote = {}
+    for id, p in pairs(ext.peers or {}) do
+        if id ~= LOOPBACK_ID then remote[#remote + 1] = p end
+    end
+    if #remote == 0 then return end
+    table.sort(remote, function(a, b) return tostring(a.name or "") < tostring(b.name or "") end)
+    local sw = disp_size()
+    local w, h = 236, 54
+    local x0, y0 = sw - w - 28, 28
+    for i, p in ipairs(remote) do
+        local y = y0 + (i - 1) * (h + 8)
+        local last = p.snaps and p.snaps[#p.snaps] or nil
+        local hp = last and last.hp or 0
+        local hp_max = last and last.hp_max or 0
+        local frac = hp_max > 0 and math.max(0, math.min(1, hp / hp_max)) or 0
+        local flags = last and last.flags or 0
+        local down = (flags & (FLAG_DOWN | 1024)) ~= 0
+        local grabbed = (flags & FLAG_GRABBED) ~= 0
+        local kind = p.appear and p.appear.kind or ""
+        pcall(draw.filled_rect, x0, y, w, h, 0x90101216)
+
+        local title = (p.name and p.name ~= "" and p.name or "Partner") .. " [" .. char_short(kind) .. "]"
+        draw.text(title, x0 + 10, y + 6, 0xFFF2ECE4)
+        local status_txt, status_col
+        if down then
+            status_txt, status_col = "DOWN", 0xFF4040FF
+        elseif grabbed then
+            status_txt, status_col = "GRABBED", 0xFF40A8FF
+        elseif hp_max > 0 then
+            status_txt, status_col = string.format("%d%%", math.floor(frac * 100 + 0.5)), 0xFFDCDCDC
+        else
+            status_txt, status_col = (p.rtt and string.format("%d ms", math.floor(p.rtt * 1000)) or "SYNC"), 0xFFB0B8C8
+        end
+        draw.text(status_txt, x0 + w - 10 - #status_txt * 7, y + 6, status_col)
+
+        local bx, by, bw, bh = x0 + 10, y + 25, w - 20, 6
+        pcall(draw.filled_rect, bx, by, bw, bh, 0x80282C34)
+        if hp_max > 0 and frac > 0 then
+            local bar_col = down and 0xFF4040DC or (frac > 0.5 and 0xFFEAEAEA or (frac > 0.25 and 0xFF40B4EC or 0xFF4040EC))
+            pcall(draw.filled_rect, bx, by, math.max(2, bw * frac), bh, bar_col)
+        end
+
+        if p.chapter and p.chapter ~= "" and me.chapter ~= "" and p.chapter ~= me.chapter then
+            draw.text(p.chapter, x0 + 10, y + 36, 0xFF9EA6B8)
+        elseif p.rtt then
+            draw.text(string.format("%d ms", math.floor(p.rtt * 1000)), x0 + 10, y + 36, 0xFF8C94A4)
+        end
+    end
+end
+
+ext.lobby_ui = nil
+ext.lobby_reset = function()
+    lobby.exit(false)
+end
+ext.lobby_refresh_menu = function()
+    local ui = find_ui1010()
+    if ui then sync_ui1010_list(ui) end
+end
+
+local T_UI1010 = sdk.find_type_definition("app.UI1010GuiBehavior")
+if T_UI1010 then
+    local pending_ui = nil
+    local m1 = T_UI1010:get_method("updateScrollListItem(via.gui.SelectItem[])")
+    if m1 then
+        sdk.hook(m1, function(args)
+            pending_ui = sdk.to_managed_object(args[2])
+            if lobby.open and me.go == nil then
+                return sdk.PreHookResult.SKIP_ORIGINAL
+            end
+        end, function(retval)
+            if pending_ui then
+                apply_ui1010_labels(pending_ui)
+                pending_ui = nil
+            end
+            return retval
+        end)
+    end
+    local m2 = T_UI1010:get_method("updateItems(app.GuiTitleSelectType[], app.GuiTitleSelectType, System.Boolean)")
+    if m2 then
+        sdk.hook(m2, function(args)
+            if not lobby.internal_upd then
+                lobby.orig_types = nil
+                lobby.menu_patched = false
+                lobby.coop_idx = nil
+            end
+        end, nil)
+    end
+
+    local force_dec = false
+    local md = T_UI1010:get_method("isSelectItemDecidable(System.Int32)")
+    if md then
+        sdk.hook(md, function(args)
+            force_dec = false
+            if lobby.open then force_dec = true return end
+            if not cfg.title_coop_menu or me.go ~= nil or lobby.coop_idx == nil then return end
+            local idx = sdk.to_int64(args[3]) & 0xFFFFFFFF
+            if idx == lobby.coop_idx then force_dec = true end
+        end, function(retval)
+            if force_dec then force_dec = false return sdk.to_ptr(1) end
+            return retval
+        end)
+    end
+
+    local function on_item_decided(args)
+        if me.go ~= nil then return end
+        local ui = sdk.to_managed_object(args[2])
+        local cb = args[3] and sdk.to_managed_object(args[3])
+        if ui == nil or cb == nil then return end
+        local ok, idx = pcall(cb.call, cb, "get_SelectIndex")
+        if not ok or idx == nil then return end
+        local t_now = ext.now()
+        if lobby.open then
+            if t_now - (lobby.last_dec_t or 0) < 0.12 then
+                unlock_ui1010_input(ui)
+                return sdk.PreHookResult.SKIP_ORIGINAL
+            end
+            lobby.last_dec_t = t_now
+            local r = lobby.rows[idx + 1]
+            unlock_ui1010_input(ui)
+            if r and r.action then
+                pcall(ui.call, ui, "triggerGuiSound", 0x9E75334F)
+                ext.later(function()
+                    r.action()
+                    local u = find_ui1010()
+                    if u and lobby.open then sync_ui1010_list(u) end
+                    if u then unlock_ui1010_input(u) end
+                end)
+            end
+            return sdk.PreHookResult.SKIP_ORIGINAL
+        end
+        if not cfg.title_coop_menu or lobby.coop_idx == nil then return end
+        if idx == lobby.coop_idx then
+            unlock_ui1010_input(ui)
+            if t_now - (lobby.last_dec_t or 0) >= 0.12 then
+                lobby.last_dec_t = t_now
+                pcall(ui.call, ui, "triggerGuiSound", 0x9E75334F)
+                ext.later(function()
+                    lobby.enter(ui)
+                    local u = find_ui1010()
+                    if u then unlock_ui1010_input(u) end
+                end)
+            end
+            return sdk.PreHookResult.SKIP_ORIGINAL
+        end
+    end
+    for _, sig in ipairs({
+        "<setupScrollListHelper>b__9_0(app.GuiFluentScrollListHelper.CallbackArgs)",
+        "onSelectItemDecided(app.GuiFluentScrollListHelper.CallbackArgs)",
+    }) do
+        local m = T_UI1010:get_method(sig)
+        if m then sdk.hook(m, on_item_decided, nil) end
+    end
+
+    local function on_item_canceled(args)
+        if lobby.open and me.go == nil then
+            local ui = sdk.to_managed_object(args[2])
+            unlock_ui1010_input(ui)
+            ext.later(function()
+                lobby.exit(false)
+                local u = find_ui1010()
+                if u then unlock_ui1010_input(u) end
+            end)
+            return sdk.PreHookResult.SKIP_ORIGINAL
+        end
+    end
+    for _, sig in ipairs({
+        "<setupScrollListHelper>b__9_1(app.GuiFluentScrollListHelper.CallbackArgs)",
+        "onSelectItemCanceled",
+    }) do
+        local m = T_UI1010:get_method(sig)
+        if m then sdk.hook(m, on_item_canceled, nil) end
+    end
+end
+
+local T_DIORAMA = sdk.find_type_definition("app.TitleDioramaControllerV2")
+if T_DIORAMA then
+    local pending_dc = nil
+    local mu = T_DIORAMA:get_method("update")
+    if mu then
+        sdk.hook(mu, function(args)
+            pending_dc = (lobby.open and me.go == nil) and sdk.to_managed_object(args[2]) or nil
+        end, function(retval)
+            if pending_dc then
+                pcall(camera_basis, pending_dc, true)
+                pending_dc = nil
+            end
+            return retval
+        end)
+    end
+end
+
+local T_TFC = sdk.find_type_definition("app.TitleFlowController")
+if T_TFC then
+    for _, mname in ipairs({ "onContinue", "onLoadGame", "onNewGame" }) do
+        local mt = T_TFC:get_method(mname)
+        if mt then
+            sdk.hook(mt, function()
+                if lobby.open then lobby.exit(true) end
+            end, nil)
+        end
+    end
+end
+end)()
 
 -------------------------------------------------------------------------------------------------
 -- menu
@@ -6719,11 +9312,30 @@ re.on_draw_ui(function()
             sdk.copy_to_clipboard(st.lobby)
             say("lobby ID %s copied", st.lobby)
         end
+        if ext.fresh_hold and ext.fresh_hold() and me.go ~= nil then
+            imgui.text_colored("CO-OP PAUSED: you joined while your own save is loaded.", 0xFF4090FF)
+            imgui.text_colored("Join from the Main Menu to load the host's world (your saves stay untouched).", 0xFF4090FF)
+            if imgui.button("Return to Main Menu & Join Host Fresh") and ext.fresh_return_to_title then
+                ext.fresh_return_to_title()
+            end
+        elseif not st.is_host and cfg.fresh_join and me.go == nil and ext.fresh then
+            local ph = ext.fresh.phase
+            local st_txt = ph == "await_world" and (ext.fresh.parts
+                    and string.format("Getting host's world (%d%%)...", ext.fresh.parts.got * 100 // math.max(1, ext.fresh.parts.total))
+                    or "Getting host's world...")
+                or ph == "loading_world" and "Loading host's world..."
+                or ph == "starting" and "Starting co-op playthrough..."
+                or ph == "asked" and "Waiting for host to be in-game..."
+                or (ext.fresh.title and "Connecting to host..." or "Wait at Main Menu to join fresh...")
+            imgui.text_colored(st_txt, 0xFF80FFFF)
+        end
         if imgui.button("Invite friends (Steam overlay)") then net.invite() end
-        imgui.same_line()
-        if imgui.button("Teleport to partner") then say("%s", teleport_to_partner()) end
-        imgui.same_line()
-        if imgui.button("Go to partner's chapter") then say("%s", go_to_partner_chapter()) end
+        if not (ext.fresh_hold and ext.fresh_hold()) then
+            imgui.same_line()
+            if imgui.button("Teleport to partner") then say("%s", teleport_to_partner()) end
+            imgui.same_line()
+            if imgui.button("Go to partner's chapter") then say("%s", go_to_partner_chapter()) end
+        end
         imgui.same_line()
         if imgui.button("Check sync with partner") and ext.check then say("sync check: %s", ext.check.request("by hand")) end
         imgui.same_line()
@@ -6733,16 +9345,9 @@ re.on_draw_ui(function()
             save_cfg()
             net.leave()
         end
-        -- give your partner something from your hands
-        if ext.give and me.go and imgui.tree_node("Give your partner (dropped at your feet, in both games)") then
-            local ok, items = pcall(ext.give.items)
-            if not ok or #items == 0 then imgui.text("nothing to give (ammo, healing items and materials can be given)") end
-            for i, e in ipairs(ok and items or {}) do
-                if imgui.button("Drop##give" .. i) then ext.give.drop(e) end
-                imgui.same_line()
-                imgui.text(string.format("%s x%d", e.name, e.count))
-            end
-            imgui.tree_pop()
+        -- items are shared straight from the in-game Inventory context menu ("Give to partner"); keep text tip here
+        if me.go then
+            imgui.text("Tip: Open Inventory and select an item -> 'Give to partner' to drop it in both games.")
         end
     elseif st.state == "creating" or st.state == "joining" then
         imgui.text("...")
@@ -6754,7 +9359,7 @@ re.on_draw_ui(function()
         end
         if imgui.button("Host a co-op session") then
             session.left, session.rj = false, nil
-            net.host(2, cfg.public_lobby and 2 or 1)
+            net.host(ext.MAX_PLAYERS or 4, cfg.public_lobby and 2 or 1)
         end
         imgui.same_line()
         local cp, vp = imgui.checkbox("Anyone with the ID can join", cfg.public_lobby)
@@ -6787,6 +9392,51 @@ re.on_draw_ui(function()
         end
     end
 
+    imgui.separator()
+    if me.go == nil and ext.lobby then
+        if imgui.button(ext.lobby.open and "Close Title Co-op Lobby" or "Open Title Co-op Lobby") then
+            if ext.lobby.open then ext.lobby.exit(false) else ext.lobby.enter() end
+        end
+    end
+    if ext.charsel then
+        local cs = ext.charsel
+        local cur_label = me.kind == "cp_A000" and "Leon" or me.kind == "cp_A100" and "Grace" or (me.kind ~= "" and me.kind or "-")
+        imgui.text("Character: " .. cur_label .. "   (choice: " .. tostring(cfg.char_pref) .. ")")
+        if imgui.button("Story default##char_auto") then
+            cfg.char_pref = "auto" save_cfg()
+            if me.go then cs.request("auto") end
+        end
+        imgui.same_line()
+        if imgui.button("Leon##char_leon") then
+            cfg.char_pref = "cp_A000" save_cfg()
+            if me.go then cs.request("cp_A000") end
+        end
+        imgui.same_line()
+        if imgui.button("Grace##char_grace") then
+            cfg.char_pref = "cp_A100" save_cfg()
+            if me.go then cs.request("cp_A100") end
+        end
+        if cs.is_swapped and cs.is_swapped() then
+            imgui.text_colored("Non-story character active: story saves are blocked. Click 'Story default' to restore & save.", 0xFF40C0FF)
+        elseif cs.status ~= "" then
+            imgui.text(cs.status)
+        end
+        imgui.text("Control mode: " .. tostring(cfg.perspective))
+        if imgui.button("Story default##persp_auto") then
+            cfg.perspective = "auto" save_cfg()
+            if me.go and ext.apply_perspective then ext.apply_perspective(true) end
+        end
+        imgui.same_line()
+        if imgui.button("Third Person##persp_tps") then
+            cfg.perspective = "tps" save_cfg()
+            if me.go and ext.apply_perspective then ext.apply_perspective(true) end
+        end
+        imgui.same_line()
+        if imgui.button("First Person##persp_fps") then
+            cfg.perspective = "fps" save_cfg()
+            if me.go and ext.apply_perspective then ext.apply_perspective(true) end
+        end
+    end
     imgui.separator()
     for id, p in pairs(peers) do
         local pup = p.puppet
@@ -6836,6 +9486,12 @@ re.on_draw_ui(function()
     c, v = imgui.checkbox("Go down instead of dying while your partner is with you", cfg.revive); if c then cfg.revive, changed = v, true end
     c, v = imgui.checkbox("Ammo, healing and materials: each player picks up their own", cfg.pickups_for_both); if c then cfg.pickups_for_both, changed = v, true end
     c, v = imgui.checkbox("Name tags", cfg.nametags); if c then cfg.nametags, changed = v, true end
+    c, v = imgui.checkbox("Partner HUD card (top-right)", cfg.partner_hud); if c then cfg.partner_hud, changed = v, true end
+    c, v = imgui.checkbox("Co-op lobby on Main Menu", cfg.title_coop_menu)
+    if c then
+        cfg.title_coop_menu, changed = v, true
+        if ext.lobby_refresh_menu then ext.lobby_refresh_menu() end
+    end
     c, v = imgui.slider_int("Pose updates per second", cfg.send_hz, 5, 30); if c then cfg.send_hz, changed = v, true end
     c, v = imgui.slider_float("Smoothing delay (s)", cfg.interp_delay, 0.05, 0.4); if c then cfg.interp_delay, changed = v, true end
     if changed then save_cfg() end
@@ -6857,7 +9513,7 @@ end
 _G.re9coop = { peers = function() return peers end, me = me, set_loopback = set_loopback, cfg = cfg, foes = foes,
     teleport_to_partner = teleport_to_partner, world = world, gim = gim, story = story,
     go_to_partner_chapter = go_to_partner_chapter, box = box, saves = saves, gimmick_ctrl = gimmick_ctrl, ext = ext,
-    on_ctrl = on_ctrl,
+    on_ctrl = on_ctrl, charsel = ext.charsel,
     -- what every part of the mod sees in this chapter (for the chapter-by-chapter test)
     selftest = function()
         local function count(t) local n = 0 for _ in pairs(t or {}) do n = n + 1 end return n end

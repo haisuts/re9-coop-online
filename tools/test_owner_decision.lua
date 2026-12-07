@@ -76,5 +76,55 @@ for i, c in ipairs(down_missing) do
     end
 end
 local total = #cases + #boss_cases + #down_cases + #down_missing
+
+local mfn = src:match("foes%.owner_decision_multi = function%(.-\nend\n")
+assert(mfn, "owner_decision_multi not found")
+local foes_tbl = load(hyst .. "\nlocal foes = {}\n" .. mfn .. "\nreturn foes")()
+local odm = foes_tbl.owner_decision_multi
+
+local multi_cases = {
+    { nil, false, false, {
+        { id = "HOST", dist = 12, here = true, down = false },
+        { id = "P2",   dist = 8,  here = true, down = false },
+        { id = "P3",   dist = 3,  here = true, down = false },
+        { id = "P4",   dist = 15, here = true, down = false },
+    }, "P3", "4P: unassigned picks nearest alive" },
+    { "P2", false, false, {
+        { id = "HOST", dist = 10, here = true, down = false },
+        { id = "P2",   dist = 6,  here = true, down = false },
+        { id = "P3",   dist = 4,  here = true, down = false },
+        { id = "P4",   dist = 9,  here = true, down = false },
+    }, "P2", "4P: 2m closer stays on P2 (hysteresis 3m)" },
+    { "P2", false, false, {
+        { id = "HOST", dist = 10, here = true, down = false },
+        { id = "P2",   dist = 8,  here = true, down = false },
+        { id = "P3",   dist = 4,  here = true, down = false },
+        { id = "P4",   dist = 9,  here = true, down = false },
+    }, "P3", "4P: 4m closer hands over to P3" },
+    { "HOST", false, true, {
+        { id = "HOST", dist = 2,  here = true, down = true },
+        { id = "P2",   dist = 1,  here = true, down = true },
+        { id = "P3",   dist = 14, here = true, down = false },
+        { id = "P4",   dist = 9,  here = false, down = false },
+    }, "P3", "4P boss: host & P2 down, P4 missing arena -> hands to standing P3" },
+    { "P3", false, true, {
+        { id = "HOST", dist = 18, here = true, down = false },
+        { id = "P2",   dist = 5,  here = true, down = false },
+        { id = "P3",   dist = 15, here = true, down = false },
+    }, "P3", "4P boss: P3 15m away stays on P3" },
+    { "P3", false, true, {
+        { id = "HOST", dist = 18, here = true, down = false },
+        { id = "P2",   dist = 5,  here = true, down = false },
+        { id = "P3",   dist = 25, here = true, down = false },
+    }, "P2", "4P boss: P3 25m away, P2 <8m takes over" },
+}
+for i, c in ipairs(multi_cases) do
+    local got = odm(c[1], c[2], c[3], c[4])
+    if got ~= c[5] then
+        fails = fails + 1
+        print(("FAIL multi %d %s: got %s want %s"):format(i, c[6], tostring(got), tostring(c[5])))
+    end
+end
+total = total + #multi_cases
 print(("%d/%d cases pass"):format(total - fails, total))
 if fails > 0 then os.exit(1) end
