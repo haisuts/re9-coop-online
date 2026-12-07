@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.16.0"
+local VERSION = "0.16.1"
 local PROTO = 20
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -324,14 +324,22 @@ local function refresh_player()
         end
         me.leaving = nil
     end
-    -- the joints we read are the player's own (checked every second; they are rebuilt with the body)
+    -- the joints we read are the player's own (checked every second; they are rebuilt with the body),
+    -- and the chapter folder the player object lives in (a reset/new game can reuse the same object address)
     if a == me.go_addr and me.joints and now() >= (me.joints_check or 0) then
-        me.joints_check = now() + 1
+        me.joints_check = now() + 0.5
         local ok_js, js = pcall(function() return go:call("get_Transform"):call("get_Joints") end)
         if not ok_js or js == nil then forget_player() return false end
         local n = js:call("get_Length") or 0
         local first = n > 0 and js:call("GetValue(System.Int32)", 0) or nil
-        if n ~= #me.joints or (first and me.joints[1] and first:get_address() ~= me.joints[1]:get_address()) then a = -1 end
+        if n ~= #me.joints or (first and me.joints[1] and first:get_address() ~= me.joints[1]:get_address()) then
+            a = -1
+        elseif not (me.charsel_swapped and me.charsel_swapped()) then
+            local ok_f, folder = pcall(go.call, go, "get_Folder")
+            local path = ok_f and folder and folder:call("get_Path") or ""
+            local fchap = path:match("^MainGame/([^/]+)") or path
+            if fchap ~= "" and me.chapter ~= "" and fchap ~= me.chapter then a = -1 end
+        end
     end
     if a ~= me.go_addr then
         forget_player()
@@ -3918,10 +3926,12 @@ story_late = function(t_now)
         for _, blob in ipairs(out) do send_ctrl(blob) end
         story.stats.sent = story.stats.sent + #out
     end
-    -- follow the host into its chapter
+    -- follow the host into its chapter (never mid-newgame setup or right on arrival before the scene settles)
     local hp = host_peer()
     local f = story.follow
+    local fresh_starting = ext.fresh and ext.fresh.active and ext.fresh.phase == "starting"
     if cfg.follow_host and hp and hp.chapter ~= "" and me.chapter ~= "" and not same_chapter(hp.chapter, me.chapter)
+        and not fresh_starting and t_now - (me.loaded_at or 0) >= 8
         and #hp.snaps > 0 and t_now - hp.last < 3 and not in_cutscene() then
         if f.target ~= hp.chapter then
             f.target, f.at, f.tries = hp.chapter, t_now + 5, 0
@@ -5902,16 +5912,44 @@ local function store_kit(why)
 end
 ext.fresh_store = store_kit
 
-local function load_kit(host)
+local function chap_rank(ch)
+    if type(ch) ~= "string" then return nil end
+    local a, b = ch:match("^Chap(%d+)_(%d%d)")
+    if a and b then return tonumber(a) * 100 + tonumber(b) end
+    return nil
+end
+
+local function active_hand_user()
+    if me.go then
+        local ok_u, eq_u = pcall(function()
+            local eq = me.go:call("getComponent(System.Type)", sdk.typeof("app.PlayerEquipment"))
+            local inv = eq and eq:get_field("_Inventory")
+            local k = inv and inv:get_field("_InventoryKey")
+            return k and k:get_field("_User"):call("ToString")
+        end)
+        if ok_u and type(eq_u) == "string" and eq_u ~= "" then return eq_u end
+    end
+    return me.kind == "cp_A000" and "User01" or "User00"
+end
+
+local function load_kit(host, target_chapter)
     local ok, s = pcall(fs.read, kit_file(host))
     if not ok or s == nil or s == "" then return nil end
     local ok2, d = pcall(json.load_string, s)
-    return ok2 and type(d) == "table" and type(d.kit) == "table" and d.kit or nil
+    if not (ok2 and type(d) == "table" and type(d.kit) == "table") then return nil end
+    if type(target_chapter) == "string" and target_chapter ~= "" and type(d.chapter) == "string" and d.chapter ~= "" then
+        if (target_chapter == "Chap1_00" or target_chapter == "Chap1_01") and d.chapter ~= "Chap1_00" and d.chapter ~= "Chap1_01" then
+            return nil
+        end
+        local tr, sr = chap_rank(target_chapter), chap_rank(d.chapter)
+        if tr and sr and tr < sr then return nil end
+    end
+    return d.kit
 end
 
 local function end_playthrough(why)
     if not fresh.active then return end
-    fresh.active, fresh.phase = false, nil
+    fresh.active, fresh.phase, fresh.expect_chapter, fresh.fill_user = false, nil, nil, nil
     say("co-op playthrough over (%s): your game saves as usual again", why)
 end
 
@@ -5924,9 +5962,27 @@ local function start_new_game(chapter, difficulty)
     local dm = sdk.get_managed_singleton("app.GameDifficultyManager")
     local id = static_of(T_DIFFICULTY, difficulty)
     if dm and id then pcall(dm.call, dm, "setNewGameDifficulty", id) end
+    fresh.expect_chapter = chapter
+    pcall(mg.call, mg, "resetOverrideNextJumpScene")
+    pcall(mg.call, mg, "set_IsBattleReadyJump(System.Boolean)", false)
+    pcall(mg.call, mg, "setFoundFootageJump(System.Boolean)", false)
+    pcall(mg.call, mg, "setNewGameSceneName", chapter)
     tfc:call("onNewGame")
-    mg:call("setNewGameSceneName", chapter)
+    pcall(mg.call, mg, "setNewGameSceneName", chapter)
     return true
+end
+
+do
+    local T_MG = sdk.find_type_definition("app.MainGameFlowManager")
+    local m_su = T_MG and T_MG:get_method("app.IGameSlotSaveHandler.setupNewgame")
+    if m_su then
+        sdk.hook(m_su, function()
+            if fresh.active and fresh.via == "newgame" and fresh.expect_chapter then
+                local mg = sdk.get_managed_singleton("app.MainGameFlowManager")
+                if mg then pcall(mg.call, mg, "setNewGameSceneName", fresh.expect_chapter) end
+            end
+        end, nil)
+    end
 end
 
 -- game-slot saves are skipped during a co-op playthrough
@@ -6034,26 +6090,80 @@ end
 -- the screen stayed black after a chapter change (the game's fade wasn't lifted): fade it in
 -- (only for 2 minutes after a scene change the mod brought about: a chapter followed, a co-op
 -- playthrough started, the partner's cutscene skip; the game's own fades are left alone)
+local T_PLAYER_UPDATER = sdk.typeof("app.PlayerUpdaterBase")
+
+local function same_chap(a, b)
+    if a == nil or b == nil then return false end
+    return a == b or (a:match("^(Chap%d+_%d%d)") or a) == (b:match("^(Chap%d+_%d%d)") or b)
+end
+
+local function unlock_stuck_player()
+    local lf = sdk.get_managed_singleton("app.LevelFlowManager")
+    if lf then
+        pcall(lf.call, lf, "set_IsLevelFlowInteractLock", false)
+        pcall(lf.call, lf, "set_IsLevelFlowPauseLock", false)
+    end
+    local up = me.go and me.go:call("getComponent(System.Type)", T_PLAYER_UPDATER)
+    if up then
+        pcall(up.call, up, "setInputControl")
+        local ok_oc, oc = pcall(up.call, up, "get_OccupyBlackboardUnitCore")
+        local ou = ok_oc and oc and oc:call("get_Unit")
+        if ou then
+            pcall(ou.call, ou, "requestUnlockAllTargets")
+            pcall(ou.call, ou, "clearOccupyTarget", nil)
+        end
+    end
+end
+
 ext.fade_arm = function() fresh.fade_until = now() + 120 end
 
 local function fade_watch(t_now)
-    if t_now > (fresh.fade_until or 0) then fresh.fade_since = nil return end
+    if t_now > (fresh.fade_until or 0) then
+        fresh.fade_since, fresh.lock_since = nil, nil
+        return
+    end
     if t_now < fresh.fade_t then return end
     fresh.fade_t = t_now + 0.5
     local f = sdk.get_managed_singleton("app.FadeManager")
     local gm = sdk.get_managed_singleton("app.GuiManager")
     local paused = gm and gm:call("get_ActiveGuiWithPause")
-    if f == nil or me.go == nil or in_cutscene() or paused or not f:call("isAnyFadeOut") then
-        fresh.fade_since = nil
+    if me.go == nil or in_cutscene() or paused then
+        fresh.fade_since, fresh.lock_since = nil, nil
         return
     end
-    fresh.fade_since = fresh.fade_since or t_now
-    if t_now - fresh.fade_since > 20 then
+    if f and f:call("isAnyFadeOut") then
+        fresh.fade_since = fresh.fade_since or t_now
+        if t_now - fresh.fade_since > 15 then
+            fresh.fade_since = nil
+            ext.later(function()
+                pcall(f.call, f, "clearAllFade", 0.3, "re9coop")
+                for t = 0, 8 do pcall(f.call, f, "requestFadeIn", t, 0.3, nil, nil) end
+                unlock_stuck_player()
+            end)
+            say("the screen stayed black: faded it in")
+        end
+    else
         fresh.fade_since = nil
-        ext.later(function()
-            for t = 0, 8 do pcall(f.call, f, "requestFadeIn", t, 0.5, nil, nil) end
-        end)
-        say("the screen stayed black: faded it in")
+    end
+    if not me.down and not me.dead and not me.grabbed and t_now - (me.loaded_at or 0) > 6 then
+        local lf = sdk.get_managed_singleton("app.LevelFlowManager")
+        local up = me.go:call("getComponent(System.Type)", T_PLAYER_UPDATER)
+        local il = lf and pcall(lf.call, lf, "get_IsLevelFlowInteractLock") and lf:call("get_IsLevelFlowInteractLock")
+        local pl = lf and pcall(lf.call, lf, "get_IsLevelFlowPauseLock") and lf:call("get_IsLevelFlowPauseLock")
+        local ok_o, occ = false, false
+        if up then ok_o, occ = pcall(up.call, up, "get_IsOccupiedByOther") end
+        if il or pl or (ok_o and occ) then
+            fresh.lock_since = fresh.lock_since or t_now
+            if t_now - fresh.lock_since > 8 then
+                fresh.lock_since = nil
+                ext.later(unlock_stuck_player)
+                say("player input was stuck after transition: unlocked")
+            end
+        else
+            fresh.lock_since = nil
+        end
+    else
+        fresh.lock_since = nil
     end
 end
 
@@ -6140,16 +6250,31 @@ ext.fresh_ctrl = function(from, kind, data)
             end
         end)
     elseif kind == MSG.KIT then
-        if fresh.phase ~= "await_kit" then return end
+        if fresh.phase ~= "await_kit" and not (fresh.phase == "playing" and fresh.fill_user) then return end
         local _, s = string.unpack("<Bs4", data)
         local ok, kit = pcall(json.load_string, s)
         if not ok or type(kit) ~= "table" then return end
-        fresh.phase = "playing"
-        ext.later(function()
-            local n = apply_kit(kit)
-            say("you start with a copy of what the host carries (%d things)", n)
-            store_kit()
-        end)
+        if fresh.phase == "await_kit" then
+            fresh.phase, fresh.fill_user = "playing", nil
+            ext.later(function()
+                local n = apply_kit(kit)
+                say("you start with a copy of what the host carries (%d things)", n)
+                store_kit()
+            end)
+        else
+            local u = fresh.fill_user
+            fresh.fill_user = nil
+            local entry = u and kit[u]
+            if entry and entry.panels and #entry.panels > 0 then
+                ext.later(function()
+                    local n = apply_kit({ [u] = entry })
+                    if n > 0 then
+                        say("copied %s's starting gear from the host (%d things)", u, n)
+                        store_kit()
+                    end
+                end)
+            end
+        end
     end
 end
 
@@ -6228,7 +6353,8 @@ ext.fresh_late = function(t_now)
     -- (3 s into it: a skip right as it starts is taken but the cutscene plays on)
     local cut_now = me.go ~= nil and in_cutscene()
     if cut_now then fresh.cut_since = fresh.cut_since or t_now else fresh.cut_since = nil end
-    if fresh.active and fresh.via == "newgame" and (fresh.phase == "arrived" or fresh.phase == "starting") and cut_now
+    local expect_ok = fresh.expect_chapter == nil or me.chapter == "" or same_chap(me.chapter, fresh.expect_chapter) or (t_now - (fresh.t or t_now) >= 15)
+    if fresh.active and fresh.via == "newgame" and (fresh.phase == "arrived" or (fresh.phase == "starting" and expect_ok)) and cut_now
         and t_now - fresh.cut_since >= 3 and t_now - fresh.t < 180 and t_now >= (fresh.skip_t or 0) then
         fresh.skip_t = t_now + 1
         ext.later(skip_cutscene)
@@ -6287,25 +6413,59 @@ ext.fresh_late = function(t_now)
     end
     if not fresh.active then return end
     if fresh.phase == "starting" and me.chapter ~= "" then
+        if fresh.expect_chapter and not same_chap(me.chapter, fresh.expect_chapter) and t_now - (fresh.t or t_now) < 15 then
+            return
+        end
+        fresh.expect_chapter = nil
         fresh.phase, fresh.t = "arrived", t_now
     elseif fresh.phase == "arrived" and ext.settled() then
-        local kit = load_kit(fresh.host)
+        local kit = load_kit(fresh.host, me.chapter)
         if kit then
-            fresh.phase = "playing"
+            fresh.phase, fresh.inv_check_chap = "playing", me.chapter
             ext.later(function()
+                local cur_u = active_hand_user()
                 local n = apply_kit(kit)
                 say("your things from the last co-op session are back (%d)", n)
                 fresh.saved_t = now()
+                local inv = hand_inventories()[cur_u]
+                local cur_n = inv and #box.read_box(inv) or 0
+                local kit_n = (kit[cur_u] and kit[cur_u].panels) and #kit[cur_u].panels or 0
+                if cur_n == 0 and kit_n == 0 and me.chapter ~= "Chap1_00" and me.chapter ~= "Chap1_01" then
+                    fresh.fill_user, fresh.fill_t = cur_u, now()
+                    send_ctrl(string.pack("<BB", MSG.PLAY_REQ, PLAY_KIT), fresh.host)
+                end
             end)
         else
             send_ctrl(string.pack("<BB", MSG.PLAY_REQ, PLAY_KIT), fresh.host)
-            fresh.phase, fresh.t = "await_kit", t_now
+            fresh.phase, fresh.t, fresh.inv_check_chap = "await_kit", t_now, me.chapter
         end
     elseif fresh.phase == "await_kit" and t_now - fresh.t > 10 then
         send_ctrl(string.pack("<BB", MSG.PLAY_REQ, PLAY_KIT), fresh.host)
         fresh.t = t_now
-    elseif fresh.phase == "playing" and t_now - fresh.saved_t > 120 then
-        pcall(store_kit)
+    elseif fresh.phase == "playing" then
+        if fresh.fill_user and t_now - (fresh.fill_t or 0) > 10 then
+            fresh.fill_user = nil
+        end
+        if me.chapter ~= "" and fresh.inv_check_chap ~= me.chapter and ext.settled() then
+            fresh.inv_check_chap = me.chapter
+            if me.chapter ~= "Chap1_00" and me.chapter ~= "Chap1_01" then
+                ext.later(function()
+                    local cur_u = active_hand_user()
+                    local inv = hand_inventories()[cur_u]
+                    if inv and #box.read_box(inv) == 0 then
+                        local kit = load_kit(fresh.host, me.chapter)
+                        if kit and kit[cur_u] and kit[cur_u].panels and #kit[cur_u].panels > 0 then
+                            local n = apply_kit({ [cur_u] = kit[cur_u] })
+                            if n > 0 then say("restored %s's gear (%d)", cur_u, n) end
+                        else
+                            fresh.fill_user, fresh.fill_t = cur_u, now()
+                            send_ctrl(string.pack("<BB", MSG.PLAY_REQ, PLAY_KIT), fresh.host)
+                        end
+                    end
+                end)
+            end
+        end
+        if t_now - fresh.saved_t > 120 then pcall(store_kit) end
     end
 end
 
@@ -7520,10 +7680,20 @@ local function scene_leaving()
 end
 do
     local function on_change() pcall(scene_leaving) end
-    sdk.hook(sdk.find_type_definition("app.LevelFlowManager"):get_method("requestGameJump"), on_change, nil)
-    for _, m in ipairs(sdk.find_type_definition("app.SaveServiceManager"):get_methods()) do
-        if m:get_name() == "requestLoad" then sdk.hook(m, on_change, nil) end
+    local lfm_t = sdk.find_type_definition("app.LevelFlowManager")
+    if lfm_t then
+        for _, mn in ipairs({ "requestGameJump", "requestReset" }) do
+            local m = lfm_t:get_method(mn)
+            if m then sdk.hook(m, on_change, nil) end
+        end
     end
+    for _, m in ipairs(sdk.find_type_definition("app.SaveServiceManager"):get_methods()) do
+        local mn = m:get_name()
+        if mn == "requestLoad" or mn:match("^requestNewgame") then sdk.hook(m, on_change, nil) end
+    end
+    local tfc_t = sdk.find_type_definition("app.TitleFlowController")
+    local m_ng = tfc_t and tfc_t:get_method("onNewGame")
+    if m_ng then sdk.hook(m_ng, on_change, nil) end
 end
 
 -------------------------------------------------------------------------------------------------
@@ -7660,6 +7830,7 @@ local function is_swapped()
     return cs.story_kind ~= nil and me.go ~= nil and me.kind ~= "" and me.kind ~= "?" and me.kind ~= cs.story_kind
 end
 cs.is_swapped = is_swapped
+me.charsel_swapped = is_swapped
 
 ext.should_block_game_save = function()
     if ext.fresh and ext.fresh.active then return true, "fresh" end

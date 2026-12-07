@@ -2,7 +2,7 @@
 
 Online co-op mod (up to **4 players**) for **Resident Evil Requiem** (PC / Steam) using Steam lobbies and Steam's peer-to-peer relay (`ISteamNetworkingMessages`).
 
-> **Players:** Download the ready-to-install archive from [**Releases**](https://github.com/haisuts/re9-coop-online/releases/latest) (`RE9_Coop_Online_v0.16.0.zip`) or [**Nexus Mods**](https://www.nexusmods.com/residentevilrequiem/mods/3351).
+> **Players:** Download the ready-to-install archive from [**Releases**](https://github.com/haisuts/re9-coop-online/releases/latest) (`RE9_Coop_Online_v0.16.1.zip`) or [**Nexus Mods**](https://www.nexusmods.com/residentevilrequiem/mods/3351).
 > **Community & Support (EN / RU):** Join the [**RE9 Co-op (Online) Discord**](https://discord.gg/pg3xxpKk9q) for co-op matchmaking (LFG), setup help, and updates.
 > **Developers:** Full Lua + C++ source code, build scripts, and offline tests are in this repository.
 
@@ -27,7 +27,7 @@ Online co-op mod (up to **4 players**) for **Resident Evil Requiem** (PC / Steam
 
 ## Quick Install & Play (End Users)
 
-1. Download **`RE9_Coop_Online_v0.16.0.zip`** from [**Releases**](https://github.com/haisuts/re9-coop-online/releases/latest).
+1. Download **`RE9_Coop_Online_v0.16.1.zip`** from [**Releases**](https://github.com/haisuts/re9-coop-online/releases/latest).
 2. Extract the archive into your **Resident Evil Requiem** folder (where `re9.exe` is located) and merge the `reframework` folder.
    - Everything needed (`dinput8.dll` from REFramework nightly `01432`, `re9coop_main.lua`, `re9coop_net.dll`, and licenses) is included.
 3. Make sure **Steam** is running (with Steam Overlay enabled) and both players have the **same mod version**.
