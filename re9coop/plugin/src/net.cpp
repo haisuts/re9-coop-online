@@ -1,5 +1,6 @@
 #include "net.hpp"
 #include "steam_flat.hpp"
+#include "direct.hpp"
 
 #include <winsock2.h>
 #include <windows.h>
@@ -519,6 +520,68 @@ const char* state_name(State s) {
     return "?";
 }
 
+namespace {
+
+// our id in a direct session: a random one kept in a file next to the game (not the Steam id: two
+// games on one Steam account, or none, must still be two players)
+std::uint64_t direct_me() {
+    static std::uint64_t id = 0;
+    if (id != 0) return id;
+    char exe[MAX_PATH];
+    GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    std::string path(exe);
+    path = path.substr(0, path.find_last_of("\\/") + 1) + "reframework\\data\\re9coop_direct_id.txt";
+    {
+        std::ifstream f(path);
+        std::string line;
+        if (f && std::getline(f, line)) id = std::strtoull(line.c_str(), nullptr, 10);
+    }
+    if (id < 1000 || direct::is_addr_id(id)) {
+        LARGE_INTEGER qpc;
+        QueryPerformanceCounter(&qpc);
+        std::uint64_t x = qpc.QuadPart ^ (static_cast<std::uint64_t>(GetCurrentProcessId()) << 32) ^ GetTickCount64();
+        x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ull; x ^= x >> 33;
+        id = (x & 0x00FFFFFFFFFFFFFFull) | 0x0200000000000000ull; // never 0, never an address id
+        std::ofstream o(path);
+        if (o) o << id << '\n';
+    }
+    return id;
+}
+
+std::string direct_name(const std::string& want) {
+    if (!want.empty()) return want.substr(0, 64);
+    if (g_inited && g_api.loaded) {
+        const char* n = g_api.GetPersonaName(fr());
+        if (n && *n) return n;
+    }
+    char user[128];
+    DWORD len = sizeof(user);
+    if (GetUserNameA(user, &len) && len > 1) return std::string(user, len - 1);
+    return "Player";
+}
+
+} // namespace
+
+bool direct_host(int port, const std::string& name) {
+    std::lock_guard _{g_mx};
+    if (!g_inited) init();
+    if (g_st.state == State::InLobby && !direct::engaged()) leave();
+    return direct::host(port, direct_me(), direct_name(name));
+}
+
+bool direct_join(const std::string& addr, const std::string& name) {
+    std::lock_guard _{g_mx};
+    if (!g_inited) init();
+    const auto id = direct::parse_addr(addr);
+    if (id == 0) return false;
+    if (g_st.state == State::InLobby && !direct::engaged()) leave();
+    return direct::join(id, direct_me(), direct_name(name));
+}
+
+std::vector<std::string> direct_addresses() { return direct::local_addresses(); }
+
+bool is_direct() { return direct::engaged(); }
+
 bool init() {
     std::lock_guard _{g_mx};
     if (g_inited) return g_api.loaded || g_lan.on;
@@ -571,6 +634,7 @@ void shutdown() {
 
 void tick() {
     std::lock_guard _{g_mx};
+    direct::tick();
     if (!g_inited && !init()) return;
     if (g_lan.on) return lan_tick();
     poll_call();
@@ -597,6 +661,7 @@ void tick() {
 
 bool host(int max_members, int lobby_type) {
     std::lock_guard _{g_mx};
+    direct::leave();
     if (!g_inited && !init()) return false;
     if (g_lan.on) {
         lan_enter(true);
@@ -618,6 +683,12 @@ bool host(int max_members, int lobby_type) {
 
 bool join(std::uint64_t lobby) {
     std::lock_guard _{g_mx};
+    if (direct::is_addr_id(lobby)) {
+        if (!g_inited) init();
+        if (g_st.state == State::InLobby && !direct::engaged()) leave();
+        return direct::join(lobby, direct_me(), direct_name(""));
+    }
+    direct::leave();
     if (!g_inited && !init()) return false;
     if (lobby == 0) return false;
     if (g_lan.on) {
@@ -639,6 +710,10 @@ bool join(std::uint64_t lobby) {
 
 void leave() {
     std::lock_guard _{g_mx};
+    if (direct::engaged()) {
+        direct::leave();
+        return;
+    }
     if (!g_inited) return;
     if (g_lan.on) {
         g_st.state = State::Idle;
@@ -657,7 +732,7 @@ void leave() {
 
 bool invite_overlay() {
     std::lock_guard _{g_mx};
-    if (!g_inited || g_st.state != State::InLobby || g_lan.on) return false;
+    if (!g_inited || g_st.state != State::InLobby || g_lan.on || direct::engaged()) return false;
     g_api.ActivateGameOverlayInviteDialog(fr(), g_st.lobby);
     return true;
 }
@@ -688,12 +763,24 @@ std::vector<FriendLobby> friends_in_game() {
 Status status() {
     std::lock_guard _{g_mx};
     if (!g_inited) init();
+    if (direct::engaged()) {
+        Status st = g_st;
+        st.direct = true;
+        st.send_fail = 0;
+        st.last_send_err = 0;
+        st.relay_avail = 0;
+        st.relay_msg.clear();
+        st.session_fail.clear();
+        direct::fill(st);
+        return st;
+    }
     return g_st;
 }
 
 std::string my_name() {
     std::lock_guard _{g_mx};
-    if (!g_inited && !init()) return "";
+    if (direct::active()) return direct::my_name();
+    if (!g_inited && !init()) return direct_name("");
     if (g_lan.on) return g_lan.name;
     const char* n = g_api.GetPersonaName(fr());
     return n ? n : "";
@@ -714,6 +801,7 @@ int send(const std::string& data, bool reliable, int channel, std::uint64_t to) 
         g_loop.push_back({GetTickCount64() + (ULONGLONG)g_loop_delay, channel, data});
         ++count;
     }
+    if (direct::active()) return count + direct::send(data, reliable, channel, to);
     if (!g_inited || g_st.state != State::InLobby) return count;
     if (g_lan.on) {
         // one datagram each, or pieces for a bigger one (at most 256 x 60 KB)
@@ -757,6 +845,10 @@ std::vector<Packet> recv(int channel, int max) {
         } else {
             ++it;
         }
+    }
+    if (direct::active()) {
+        for (auto& p : direct::recv(channel, max - (int)out.size())) out.push_back(std::move(p));
+        return out;
     }
     if (!g_inited || g_st.state != State::InLobby) return out;
     if (g_lan.on) {

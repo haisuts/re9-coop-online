@@ -16,8 +16,8 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.16.1"
-local PROTO = 20
+local VERSION = "0.17.0"
+local PROTO = 21
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
 
@@ -39,6 +39,7 @@ local cfg = {
     flash_power = 2000,       -- muzzle flash light (the game's own flashlight fill light is 100)
     flash_radius = 5.0,
     enemy_sync = true,        -- share the host's enemies
+    npc_sync = true,          -- guests show the host's NPC companions (the host's game runs them)
     enemy_hz = 15,            -- enemy updates per second (host)
     enemy_posed = 4,          -- how many enemies nearest to the guest get their full skeleton
     world_sync = true,        -- share door pushes and pickups
@@ -65,6 +66,10 @@ local cfg = {
     perspective = "auto",     -- control mode: "auto" (game default), "fps" (first person), "tps" (third person)
     partner_hud = true,       -- top-right partner card (character, HP, status)
     title_coop_menu = true,   -- "Co-op" entry and 3D lobby on the title screen
+    direct_port = 27450,      -- direct connection (no Steam): the UDP port the host listens on
+    direct_addr = "",         -- direct connection: the host's address last joined ("26.1.2.3" or "26.1.2.3:27450")
+    direct_name = "",         -- direct connection: the name others see ("" = Steam name, else Windows user name)
+    last_direct = false,      -- the last session was a direct one
 }
 
 local function load_cfg()
@@ -226,6 +231,7 @@ local function forget_player()
     me.pc, me.go, me.go_addr = nil, nil, 0
     me.joints, me.names, me.j_root, me.j_hip = nil, nil, nil, nil
     me.weapon_go_addr, me.weapon_sc, me.player_sc, me.flashlight = 0, nil, nil, nil
+    me.weapon_tr, me.wb_state = nil, nil
     me.sc_addr = 0
     me.chapter, me.kind = "", ""
 end
@@ -392,7 +398,8 @@ local MSG_GIMMICK, MSG_GIMMICK_FLAGS = 19, 20
 local MSG_STORY = 21
 local MSG = { BOX = 22, SAVE = 23, GIMMICK_TRIGGER = 24, REVIVE = 25, RESCUE = 26, RECIPES = 27,
     CUTSCENE = 28, LOADED = 29, STORY_FWD = 30, DROP = 31, DROP_TAKEN = 32, PLAY_REQ = 33, PLAY = 34, KIT = 35, WORLD = 36, CHECK_REQ = 37, CHECK = 38,
-    BODY_SOUND = 39, DOOR_ANGLE = 41, GIM_JOINT = 42, SCENE = 43, CUT_PLAY = 44, ENEMIES_DEAD = 45, LOBBY = 46 }
+    BODY_SOUND = 39, DOOR_ANGLE = 41, GIM_JOINT = 42, SCENE = 43, CUT_PLAY = 44, ENEMIES_DEAD = 45, LOBBY = 46,
+    NPC = 47 }
 local FLAG_CUTSCENE = 64
 local FLAG_DOWN, FLAG_GRABBED = 128, 256
 -- 512 (written as a number where used: the main chunk is at its 200 locals): off the ground, falling or
@@ -501,6 +508,8 @@ local function msg_pose(t)
                 light:call("get_Intensity") or 1500, cone, spread)
         end
     end
+    local okw, wb = pcall(me.weapon_bones, t)
+    if okw and wb then msg = msg .. wb end
     return msg
 end
 
@@ -525,7 +534,65 @@ local function read_pose(data)
         s.light_pos, s.light_rot = Vector3f.new(x, y, z), unpack_quat(qx, qy, qz, qw)
         s.light_cone, s.light_spread = cone, spread
     end
+    -- the weapon's own bones that are off their rest pose (see me.weapon_bones)
+    if #data >= pos + 14 and string.byte(data, pos) == 0x57 then
+        local _, total, k
+        _, total, k, x, y, z, pos = string.unpack("<BBBfff", data, pos)
+        s.wb_total, s.wb, s.wpj = total, {}, Vector3f.new(x, y, z)
+        for _ = 1, k do
+            local i, px, py, pz
+            i, px, py, pz, qx, qy, qz, qw, pos = string.unpack("<Bhhhhhhh", data, pos)
+            s.wb[#s.wb + 1] = { i, Vector3f.new(px / 10000, py / 10000, pz / 10000), unpack_quat(qx, qy, qz, qw) }
+        end
+    end
     return s
+end
+
+-- The weapon's own bones (slide, trigger, hammer, magazine, cartridges: 4 to 26 of them): the copy's weapon
+-- is a bare mesh with the same bones in their rest pose, so it didn't move when its owner shot or
+-- reloaded. Each pose carries the bones that are off the pose they had when the weapon came into
+-- the hand, and for 1 s after one goes back (a pose can be lost); index, position in 0.1 mm, rotation.
+me.weapon_bones = function(t)
+    local tr = me.weapon_tr
+    if tr == nil or me.weapon_go_addr == 0 then return nil end
+    local w = me.wb_state -- per weapon object: its bones, their rest pose, its parent joint (pj)
+    if w == nil or w.addr ~= me.weapon_go_addr then
+        local js = elements(tr:call("get_Joints")) or {}
+        w = { addr = me.weapon_go_addr, joints = js, rest = {}, moved = {} }
+        for i, j in ipairs(js) do
+            local lp, lr = j:call("get_LocalPosition"), j:call("get_LocalRotation")
+            w.rest[i] = { lp.x, lp.y, lp.z, lr.x, lr.y, lr.z, lr.w }
+        end
+        me.wb_state = w
+    end
+    local function i16(v)
+        v = math.floor(v * 10000 + 0.5)
+        return v > 32767 and 32767 or (v < -32767 and -32767 or v)
+    end
+    local parts = {}
+    for i, j in ipairs(w.joints) do
+        if i > 255 or #parts >= 64 then break end
+        local lp, lr = j:call("get_LocalPosition"), j:call("get_LocalRotation")
+        local r = w.rest[i]
+        local sg = (lr.w * r[7] + lr.x * r[4] + lr.y * r[5] + lr.z * r[6]) < 0 and -1 or 1
+        local off = math.abs(lp.x - r[1]) + math.abs(lp.y - r[2]) + math.abs(lp.z - r[3]) > 0.0005
+            or math.abs(lr.x * sg - r[4]) + math.abs(lr.y * sg - r[5]) + math.abs(lr.z * sg - r[6]) + math.abs(lr.w * sg - r[7]) > 0.003
+        if off then w.moved[i] = t end
+        if off or t - (w.moved[i] or -10) < 1.0 then
+            local q = {}
+            pack_quat(lr, q)
+            parts[#parts + 1] = string.pack("<Bhhhhhhh", i, i16(lp.x), i16(lp.y), i16(lp.z), q[1], q[2], q[3], q[4])
+        end
+    end
+    -- the joint it hangs on changes with the same weapon (holster -> hand)
+    local okp, pjn = pcall(tr.call, tr, "get_ParentJoint")
+    pjn = okp and pjn or ""
+    if w.pj_name ~= pjn then
+        w.pj_name = pjn
+        w.pj = (pjn ~= "" and me.go:call("get_Transform"):call("getJointByName", pjn)) or false
+    end
+    local wp = w.pj and w.pj:call("get_LocalPosition") or Vector3f.new(0, 0, 0)
+    return string.pack("<BBBfff", 0x57, math.min(#w.joints, 255), #parts, wp.x, wp.y, wp.z) .. table.concat(parts)
 end
 
 -------------------------------------------------------------------------------------------------
@@ -535,12 +602,25 @@ local Puppet = {}
 Puppet.__index = Puppet
 
 -- "Character/ch/ch02/0200/01/00/ch0200_01_00.mesh" -> part prefab candidates in "Character/ch/ch02/0200/01/"
+-- Every path tried that doesn't exist shows as "[Missing file]" on screen (REFramework), so the one
+-- that exists comes first: _000 for almost every part (the mesh is set from the partner's anyway), the
+-- known first prefab for the parts without one (from the game's file list), and a path found missing
+-- is never tried again.
+Puppet.PFB_FIRST = { ["0100/08"] = "005", ["0100/41"] = "001", ["0100/44"] = "001", ["0150/08"] = "005",
+    ["0150/09"] = "004", ["0151/08"] = "005", ["0152/08"] = "005", ["0153/08"] = "005", ["0153/09"] = "004",
+    ["0200/15"] = "005", ["0200/45"] = "001", ["0200/48"] = "014" }
+Puppet.pfb_missing = {}
 local function prefab_candidates(mesh)
     local dir, model, slot, var = mesh:match("^(.-/)(%d%d%d%d)/(%d%d)/(%d%d)/[^/]+%.mesh$")
     if not dir then return {} end
     local base = dir .. model .. "/" .. slot .. "/ch" .. model .. "_" .. slot .. "_"
-    local c = { base .. var .. "0.pfb", base .. "000.pfb" }
-    for i = 1, 12 do c[#c + 1] = base .. string.format("%03d", i) .. ".pfb" end
+    local first = Puppet.PFB_FIRST[model .. "/" .. slot]
+    local c, seen = {}, {}
+    local function add(p) if not seen[p] and not Puppet.pfb_missing[p:lower()] then seen[p] = true c[#c + 1] = p end end
+    if first then add(base .. first .. ".pfb") end
+    add(base .. "000.pfb")
+    add(base .. var .. "0.pfb")
+    for i = 1, 12 do add(base .. string.format("%03d", i) .. ".pfb") end
     return c
 end
 
@@ -554,6 +634,7 @@ function Puppet.new(name, appear)
                 if pf then p.loads[#p.loads + 1] = { part = part, pf = pf, path = path } end
                 break
             end
+            Puppet.pfb_missing[path:lower()] = true
         end
     end
     p.skel = resource_holder("via.motion.SkeletonResource", "via.motion.SkeletonResourceHolder", appear.skel)
@@ -614,6 +695,7 @@ function Puppet:build_step()
     self.jmap = {}
     for i, n in ipairs(self.appear.names) do self.jmap[i] = by_name[n] or false end
     self.j_root, self.j_hip = by_name["root"], by_name["Hip"]
+    self.jnames = by_name -- joint name -> joint (the weapon's parent joint is looked up here)
     self.state = "ready"
     say("%s's character is ready (%d parts)", self.name, #self.parts)
 end
@@ -704,7 +786,16 @@ function Puppet:set_weapon(w, mat_legacy)
         mesh_path, mat_path = w or "", mat_legacy or ""
         pj, px, py, pz, rw, rx, ry, rz = "R_Wep", 0, 0, 0, 1, 0, 0, 0
     end
-    local want_pj = (pj ~= "" and self.jmap and self.jmap[pj]) and pj or "R_Wep"
+    -- the joint the weapon hangs on there, by name (up to v0.17.0 this looked in jmap, a list by
+    -- number, so every weapon went to R_Wep with the offset it had from its own joint: a hatchet on the
+    -- hip chain or a pistol coming out of the holster stuck out of the hand at an odd angle, or sat inside
+    -- the body where nobody saw it). A joint we don't have: the hand, as it lies in a hand.
+    local want_pj = "R_Wep"
+    if pj ~= "" and self.jnames and self.jnames[pj] then
+        want_pj = pj
+    elseif pj ~= "R_Wep" then
+        px, py, pz, rw, rx, ry, rz = 0, 0, 0, 1, 0, 0, 0
+    end
     local wkey = string.format("%s|%s|%s|%.3f,%.3f,%.3f|%.3f,%.3f,%.3f,%.3f",
         mesh_path, mat_path, want_pj, px, py, pz, rw, rx, ry, rz)
     if self.state ~= "ready" or self.weapon_key == wkey then return end
@@ -726,12 +817,89 @@ function Puppet:set_weapon(w, mat_legacy)
     t:call("set_LocalPosition", Vector3f.new(px, py, pz))
     t:call("set_LocalRotation", Quaternion.new(rw, rx, ry, rz))
     if not same_res and mesh_path ~= "" then
-        local mh = resource_holder("via.render.MeshResource", "via.render.MeshResourceHolder", mesh_path)
-        local mm = mat_path ~= "" and resource_holder("via.render.MeshMaterialResource", "via.render.MeshMaterialResourceHolder", mat_path)
+        -- our own copy of the same weapon, loaded already, if we carry it (a holder made while the host's
+        -- world was loading never loaded: the guest's copy of the host held nothing, 2026-12-09)
+        local mh, mm
+        pcall(function()
+            local c = me.go and me.go:call("get_Transform"):call("get_Child")
+            while c do
+                local m = c:call("get_GameObject"):call("getComponent(System.Type)", TYPE_MESH)
+                local h = m and m:call("getMesh")
+                if h and h:call("get_ResourcePath") == mesh_path then
+                    mh = h
+                    local mt = m:call("get_Material")
+                    if mt and mt:call("get_ResourcePath") == mat_path then mm = mt end
+                    break
+                end
+                c = c:call("get_Next")
+            end
+        end)
+        mh = mh or resource_holder("via.render.MeshResource", "via.render.MeshResourceHolder", mesh_path)
+        mm = mm or (mat_path ~= "" and resource_holder("via.render.MeshMaterialResource", "via.render.MeshMaterialResourceHolder", mat_path))
         if mh then self.weapon_meshc:call("setMesh", mh) end
         if mm then self.weapon_meshc:call("set_Material", mm) end
     end
     self.weapon:call("set_DrawSelf", self.visible and mesh_path ~= "")
+end
+
+-- The partner's weapon bones (from me.weapon_bones) on our copy of the weapon; the ones they stop
+-- sending go back to the copy's rest pose. Only when the copy's weapon has as many bones as theirs.
+function Puppet:set_weapon_bones(s)
+    if self.state ~= "ready" or self.weapon == nil or self.weapon_mesh == "" then return end
+    -- where the weapon's joint (R_Wep) sits in the hand: the animation moves it (8 cm for the pistol) and
+    -- the pose only carries rotations, so the copy's weapon sat deep in the palm
+    local pj = self.weapon_pj and self.jnames and self.jnames[self.weapon_pj]
+    if self.wpj_joint and self.wpj_joint ~= pj then
+        pcall(self.wpj_joint.call, self.wpj_joint, "set_LocalPosition", self.wpj_rest)
+        self.wpj_joint = nil
+    end
+    if pj and s and s.wpj then
+        if self.wpj_joint == nil then self.wpj_joint, self.wpj_rest = pj, pj:call("get_LocalPosition") end
+        pj:call("set_LocalPosition", s.wpj)
+    end
+    if self.wj_mesh ~= self.weapon_mesh then
+        for i in pairs(self.wj_set or {}) do
+            local j, r = self.wj and self.wj[i], self.wj_rest and self.wj_rest[i]
+            if j and r then pcall(j.call, j, "set_LocalPosition", r[1]) pcall(j.call, j, "set_LocalRotation", r[2]) end
+        end
+        local js = elements(self.weapon:call("get_Transform"):call("get_Joints")) or {}
+        if #js == 0 then
+            -- the mesh is still loading; one that hasn't in 2 s never will: the weapon is made again
+            -- (up to 3 times a weapon)
+            local t = now()
+            if self.wj_wait_mesh ~= self.weapon_mesh then self.wj_wait_mesh, self.wj_wait_t, self.wj_remakes = self.weapon_mesh, t, 0 end
+            if self.visible and t - self.wj_wait_t > 2 and self.wj_remakes < 3 then
+                self.wj_remakes, self.wj_wait_t = self.wj_remakes + 1, t
+                destroy_go(self.weapon)
+                self.weapon, self.weapon_meshc, self.weapon_key, self.weapon_mesh, self.weapon_mat = nil, nil, nil, nil, nil
+                self.wpj_joint = nil
+            end
+            return
+        end
+        self.wj_mesh, self.wj, self.wj_rest, self.wj_set = self.weapon_mesh, js, {}, {}
+        for i, j in ipairs(js) do self.wj_rest[i] = { j:call("get_LocalPosition"), j:call("get_LocalRotation") } end
+    end
+    local wb = s and s.wb
+    if wb and s.wb_total ~= #self.wj then wb = nil end
+    local seen = {}
+    for _, e in ipairs(wb or {}) do
+        local j = self.wj[e[1]]
+        if j then
+            j:call("set_LocalPosition", e[2])
+            j:call("set_LocalRotation", e[3])
+            seen[e[1]], self.wj_set[e[1]] = true, true
+        end
+    end
+    for i in pairs(self.wj_set) do
+        if not seen[i] then
+            local j, r = self.wj[i], self.wj_rest[i]
+            if j and r then
+                j:call("set_LocalPosition", r[1])
+                j:call("set_LocalRotation", r[2])
+            end
+            self.wj_set[i] = nil
+        end
+    end
 end
 
 -- Lights: a light component made with createComponent() ignores its intensity / cone / spread (they
@@ -839,7 +1007,8 @@ function Puppet:head_position()
 end
 
 function Puppet:destroy()
-    self.jmap, self.j_root, self.j_hip, self.weapon_meshc = nil, nil, nil, nil
+    self.jmap, self.j_root, self.j_hip, self.weapon_meshc, self.jnames = nil, nil, nil, nil, nil
+    self.wj, self.wj_rest, self.wj_set, self.wj_mesh = nil, nil, nil, nil
     if self.muzzle then destroy_go(self.muzzle.go) end
     if self.torch then destroy_go(self.torch.go) end
     self.muzzle, self.torch, self.torch_on = nil, nil, false
@@ -1090,7 +1259,11 @@ local function receive()
     end
     for _, m in ipairs(net.recv(CH_ENEMY, 512)) do
         stats.rx, stats.rx_bytes = stats.rx + 1, stats.rx_bytes + #m.data
-        if enemy_recv then enemy_recv(m.from, m.data, t_now) end
+        if string.byte(m.data, 1) == MSG.NPC then
+            if ext.npc then ext.npc.recv(m.from, m.data, t_now) end
+        elseif enemy_recv then
+            enemy_recv(m.from, m.data, t_now)
+        end
     end
 end
 
@@ -1126,6 +1299,7 @@ local function update_peer(p, t_now)
     end
     pup:apply(pos, rot, a, b, f)
     pup:update_flashlight(f >= 0.5 and b or a, pos, rot)
+    pcall(pup.set_weapon_bones, pup, f >= 0.5 and b or a)
 end
 
 -------------------------------------------------------------------------------------------------
@@ -1342,7 +1516,20 @@ local function puppetize(id, e, wake)
 end
 
 -- Damage the host of the damage message gets applied without being forwarded again.
+-- Not during a cutscene here or in the 5 s after one: an enemy that played in it (Chap3_10's doctor,
+-- Cp_B000) is still being taken out of the scene, and the partner's kill made it drop its weapon into
+-- a mesh whose scene actors were gone (c0000005 in MeshController, stand 2026-12-09). Kills try again.
+ext.cutscene_near = function()
+    if in_cutscene == nil then return false end
+    if in_cutscene() then return true end
+    return now() - (ext.cut_last or -100) < 5
+end
+
 local function apply_damage(e, which, dmg, b1, b2)
+    if ext.cutscene_near() then
+        foes.stats.dmg_held = (foes.stats.dmg_held or 0) + 1
+        return false
+    end
     local hp = e.ctx:call("get_HitPoint")
     if hp == nil then return end
     foes.bypass = true
@@ -1841,6 +2028,7 @@ local function peer_render_time(t_now, pid)
 end
 
 foes.kill_step = function(id, e, tries)
+    if ext.cutscene_near() then return tries, false end
     if not e.ctx:call("get_IsSpawn") then return tries, false end
     if e.ctx:call("get_IsDead") then return tries, true end
     local ctl = spawn_control(e)
@@ -1912,7 +2100,7 @@ local function enemies_tick(t_now)
                         ext.spawn_by_param(id, e, st)
                     end
                 end
-            elseif not fresh and (pup or spawned) then
+            elseif not fresh and (pup or spawned) and not (st.flags & F_DEAD ~= 0 and ext.cutscene_near()) then
                 local ctl = spawn_control(e)
                 if ctl then ctl_request(ctl, st.flags & F_DEAD ~= 0 and "requestKill" or "requestSuspend") end
                 release_puppet(id, false)
@@ -2366,7 +2554,22 @@ re.on_application_entry("LateUpdateBehavior", function()
         local quiet = t - dv.t
         local auto_hold = dv.final and math.abs(dv.target) > 10 and (pcall(function() return d:get_field("_IsAutoCloseEnable") == true end) and d:get_field("_IsAutoCloseEnable") == true)
         local max_hold = auto_hold and 8.0 or (dv.final and 2.5 or 3.0)
+        -- a door a shared NPC (a puppet here) went through: the host's copy stays open there, ours swung
+        -- shut by itself once the host's angle stopped coming (Gm08_022/023 closed behind the guest's
+        -- nurse). Held at the host's angle until the host's moves again (a new drive) or we touch it.
+        if ext.npc and dv.final and math.abs(dv.target) > 10 then
+            if not dv.npc and ext.npc.near_door(d) then dv.npc = true end
+            if dv.npc then max_hold = 600.0 end
+        end
         if not ok or type(cur) ~= "number" or (ok_busy and busy) or quiet > max_hold or t - ((world.mine_at or {})[id] or -10) < 1.5 then
+            -- locked behind the NPC (the host's game shuts Gm08_023 and locks it once the nurse is
+            -- through; a locked door's angle isn't sent, so ours stayed open): shut it here too
+            if dv.npc and ok_busy and busy and pcall(function() return d:call("get_IsActionTypeLock") == true end)
+                and d:call("get_IsActionTypeLock") == true then
+                pcall(d.set_field, d, "_CurrAngle", 0.0)
+                pcall(d.set_field, d, "_TargetAngle", 0.0)
+                A.last[id] = 0.0
+            end
             A.drive[id] = nil
         else
             local step = DOOR_DEG_PER_S * math.max(dt, 1 / 120)
@@ -2561,8 +2764,12 @@ ext.npc_doors_late = function(t_now)
     for _, npc in ipairs(list) do
         local ok_st, st = pcall(npc.ns.call, npc.ns, "get_State")
         local ok_dv, dv = pcall(npc.ns.get_field, npc.ns, "<DirectionVector>k__BackingField")
+        -- a shared NPC run by the host (a puppet here) pushes nothing: the host's copy opens the doors
+        -- and their angles come from the host (a guest's push too fought them: the leaves of Gm08_023
+        -- ended up swung the other way)
+        local puppet = ext.npc and ext.npc.is_puppet(npc.go)
         local ok_np, np = pcall(function() return npc.go:call("get_Transform"):call("get_Position") end)
-        if ok_st and st == 1 and ok_dv and dv and (dv.x * dv.x + dv.z * dv.z) > 0.04 and ok_np and np then
+        if not puppet and ok_st and st == 1 and ok_dv and dv and (dv.x * dv.x + dv.z * dv.z) > 0.04 and ok_np and np then
             for id, d in pairs(world.doors) do
                 if not (world.angle and world.angle.drive and world.angle.drive[id]) then
                     local ok_dgo, dgo = pcall(d.call, d, "get_GameObject")
@@ -2598,6 +2805,280 @@ ext.npc_doors_late = function(t_now)
                         end
                     end
                 end
+            end
+        end
+    end
+end
+end)()
+
+-------------------------------------------------------------------------------------------------
+-- shared NPC companions: the host's game runs them, the others show the host's
+-------------------------------------------------------------------------------------------------
+-- NPCs (CharacterManager.<NPCContextList>, e.g. the nurse cp_E600 in Chap3_10) have the same scene
+-- GUID in every game, like enemies. Each game used to run its own copy: the host's nurse waited by the
+-- elevator while the guest's led the guest to the doors. Now the host sends every spawned NPC 15 times
+-- a second on the enemy channel (MSG.NPC: place, facing, its NavigationSupporter state and direction,
+-- and its skeleton with a hash of the joint names). A guest's copy with a fresh state from the host
+-- becomes a puppet: its AI (think, lock-on, turn, out of area, NPCActionDriver, RoleAction) is off, it
+-- is warped to the host's place before animation and posed from the host's skeleton after it. Doors:
+-- the host's copy pushes them (ext.npc_doors_late) and their angles come over like any door's; a
+-- puppet pushes none (the two pushes fought). In a cutscene (here or the host's) or with no word from the host for 2 s (the host's
+-- copy put away, the host elsewhere), the guest's copy gets its own AI back.
+;(function()
+local NPC_HEAD = "<Bs1s1dBfffhhhhBhh"
+local NF_POSE, NF_CUT = 1, 2
+local T_NS = sdk.typeof("app.NavigationSupporter")
+local T_OFF = { sdk.typeof("app.NPCActionDriver"), sdk.typeof("app.CharacterRoleActionDriver"),
+    sdk.typeof("app.NPCLockOnTargetDriver") }
+local npc = { index = {}, index_t = 0, index_chapter = "", states = {}, puppets = {}, nav = {}, next_send = 0,
+    stats = { sent = 0, recv = 0, puppets = 0, warps = 0, posed = 0 } }
+ext.npc = npc
+
+local function names_hash(names)
+    local h = 5381
+    for _, n in ipairs(names) do
+        for i = 1, #n do h = (h * 33 + n:byte(i)) & 0xFFFFFFFF end
+        h = (h * 33 + 44) & 0xFFFFFFFF
+    end
+    return h
+end
+
+local function joints_of(go, kind)
+    local jt = enemy_joints(go, kind)
+    if jt and jt.hash == nil then jt.hash = names_hash(jt.names) end
+    return jt
+end
+
+local function sharing()
+    return cfg.npc_sync ~= false and foes.active and foes.test == nil and next(foes.chapter_peers) ~= nil
+end
+
+local function refresh(t_now)
+    if t_now < npc.index_t and npc.index_chapter == me.chapter then return end
+    npc.index_t, npc.index_chapter = t_now + 2, me.chapter
+    local cm = character_manager()
+    local list = cm and cm:get_field("<NPCContextList>k__BackingField")
+    local okc, cnt = pcall(function() return list and list:call("get_Count") end)
+    local idx = {}
+    if okc and cnt then
+        for i = 0, cnt - 1 do
+            local ok, ctx = pcall(list.call, list, "get_Item", i)
+            local okid, id = pcall(function() return ctx:call("get_ID"):call("ToString") end)
+            if ok and ctx and okid and id then
+                local e = npc.index[id]
+                if e == nil or e.ctx:get_address() ~= ctx:get_address() then
+                    local okk, kind = pcall(function() return ctx:call("get_KindID"):call("ToString") end)
+                    e = { ctx = ctx, kind = okk and kind or "?" }
+                end
+                idx[id] = e
+            end
+        end
+    end
+    npc.index = idx
+end
+
+local function drivers_on(pup, on)
+    pcall(set_ai, pup.upd, pup.go, on)
+    for _, t in ipairs(T_OFF) do
+        local okc, c = pcall(pup.go.call, pup.go, "getComponent(System.Type)", t)
+        if okc and c then pcall(c.call, c, "set_IsEnable", on) end
+    end
+end
+
+-- restore = false after a load: the objects may be gone, only forget them
+local function release(id, restore)
+    local pup = npc.puppets[id]
+    if pup == nil then return end
+    if restore then drivers_on(pup, true) end
+    npc.nav[pup.go_addr] = nil
+    npc.puppets[id] = nil
+end
+npc.release_all = function(restore)
+    for id in pairs(npc.puppets) do release(id, restore) end
+end
+
+local function puppetize(id, e)
+    local okg, go = pcall(e.ctx.call, e.ctx, "get_GameObject")
+    local oku, upd = pcall(e.ctx.call, e.ctx, "get_CharacterUpdaterBase")
+    if not (okg and go and oku and upd) then return nil end
+    local pup = { go = go, upd = upd, kind = e.kind, ctx_addr = e.ctx:get_address(), go_addr = go:get_address() }
+    drivers_on(pup, false)
+    npc.puppets[id] = pup
+    return pup
+end
+
+-- host: our NPCs to everyone in this chapter -----------------------------------------------------
+local function send_npcs(t_now)
+    if t_now < npc.next_send then return end
+    npc.next_send = t_now + 1 / math.max(1, cfg.enemy_hz)
+    local cut = in_cutscene() and NF_CUT or 0
+    for id, e in pairs(npc.index) do
+        local ok_sp, is_sp = pcall(e.ctx.call, e.ctx, "get_IsSpawn")
+        local ok_g, go = pcall(e.ctx.call, e.ctx, "get_GameObject")
+        if ok_sp and is_sp and ok_g and go then
+            local ok_t, pos, rot = pcall(function()
+                local tr = go:call("get_Transform")
+                return tr:call("get_Position"), tr:call("get_Rotation")
+            end)
+            if ok_t and pos and rot then
+                local ns = go:call("getComponent(System.Type)", T_NS)
+                local ok_st, nst = pcall(function() return ns and ns:call("get_State") end)
+                local ok_dv, dv = pcall(function() return ns and ns:get_field("<DirectionVector>k__BackingField") end)
+                nst = ok_st and type(nst) == "number" and nst or 0
+                dv = ok_dv and dv or nil
+                local jt = joints_of(go, e.kind)
+                local jq, skel = {}, ""
+                if jt then
+                    local ok_jq, hip = pcall(function()
+                        for _, j in ipairs(jt.list) do pack_quat(j:call("get_LocalRotation"), jq) end
+                        return jt.hip and jt.hip:call("get_LocalPosition")
+                    end)
+                    hip = ok_jq and hip or Vector3f.new(0, 0, 0)
+                    if ok_jq and #jq == #jt.list * 4 then
+                        skel = string.pack("<I4fffB", jt.hash, hip.x, hip.y, hip.z, #jt.list)
+                            .. string.pack("<" .. string.rep("h", #jq), table.unpack(jq))
+                    end
+                end
+                local q = {}
+                pack_quat(rot, q)
+                local msg = string.pack(NPC_HEAD, MSG.NPC, me.chapter, id, t_now, cut | (skel ~= "" and NF_POSE or 0),
+                    pos.x, pos.y, pos.z, q[1], q[2], q[3], q[4], nst & 0xFF, dv and q16(dv.x) or 0, dv and q16(dv.z) or 0)
+                    .. skel
+                for pid in pairs(foes.chapter_peers) do
+                    local n = net.send(msg, false, CH_ENEMY, pid)
+                    stats.tx, stats.tx_bytes = stats.tx + n, stats.tx_bytes + #msg * n
+                end
+                npc.stats.sent = npc.stats.sent + 1
+            end
+        end
+    end
+end
+
+-- guest: what the host sends ---------------------------------------------------------------------
+local function read_npc(data)
+    local s = {}
+    local _, x, y, z, qx, qy, qz, qw, dx, dz, pos
+    _, s.chapter, s.id, s.t, s.flags, x, y, z, qx, qy, qz, qw, s.nav, dx, dz, pos = string.unpack(NPC_HEAD, data)
+    s.pos, s.rot = Vector3f.new(x, y, z), unpack_quat(qx, qy, qz, qw)
+    s.dv = Vector3f.new(dx / 32767, 0, dz / 32767)
+    if s.flags & NF_POSE ~= 0 and pos <= #data then
+        local n
+        s.hash, x, y, z, n, pos = string.unpack("<I4fffB", data, pos)
+        s.hip, s.j = Vector3f.new(x, y, z), {}
+        for i = 1, n do
+            qx, qy, qz, qw, pos = string.unpack("<hhhh", data, pos)
+            s.j[i] = unpack_quat(qx, qy, qz, qw)
+        end
+    end
+    return s
+end
+
+npc.recv = function(from, data, t_now)
+    if foes.arbiter or not foes.chapter_peers[from] then return end
+    local ok, s = pcall(read_npc, data)
+    if not ok or s.chapter ~= me.chapter then return end
+    local st = npc.states[s.id]
+    if st == nil then
+        st = { snaps = {}, last = 0 }
+        npc.states[s.id] = st
+    end
+    st.last, st.chapter, st.owner_id, st.flags = t_now, s.chapter, from, s.flags
+    npc.stats.recv = npc.stats.recv + 1
+    local snaps = st.snaps
+    if #snaps > 0 and s.t <= snaps[#snaps].t then return end
+    snaps[#snaps + 1] = s
+    while #snaps > 8 do table.remove(snaps, 1) end
+end
+
+-- true for a GameObject that is one of our puppets (ext.npc_doors_late leaves those alone)
+npc.is_puppet = function(go)
+    if next(npc.nav) == nil then return false end
+    local ok, a = pcall(go.get_address, go)
+    return ok and npc.nav[a] == true
+end
+
+-- true when one of our puppets stands within 2.5 m of a door (world's door drive holds it open then)
+npc.near_door = function(d)
+    if next(npc.puppets) == nil then return false end
+    local ok, dp = pcall(function() return d:call("get_GameObject"):call("get_Transform"):call("get_Position") end)
+    if not ok or dp == nil then return false end
+    for _, pup in pairs(npc.puppets) do
+        local p = pup.pos
+        if p and math.abs(p.y - dp.y) < 1.5 and (p.x - dp.x) ^ 2 + (p.z - dp.z) ^ 2 < 6.25 then return true end
+    end
+    return false
+end
+
+-- before animation: puppets on / off, warped to the host's place
+npc.tick = function(t_now)
+    if not sharing() or foes.arbiter or me.go == nil then
+        if next(npc.puppets) ~= nil then npc.release_all(me.go ~= nil) end
+        if not sharing() then npc.states = {} end
+        return
+    end
+    if npc.index_chapter ~= me.chapter then
+        npc.release_all(false)
+        npc.states = {}
+    end
+    refresh(t_now)
+    local cut = in_cutscene()
+    local cm = character_manager()
+    local count = 0
+    for id, e in pairs(npc.index) do
+        local st = npc.states[id]
+        local pup = npc.puppets[id]
+        local ok_g, go = pcall(e.ctx.call, e.ctx, "get_GameObject")
+        if pup and (not ok_g or go == nil or pup.ctx_addr ~= e.ctx:get_address() or go:get_address() ~= pup.go_addr) then
+            release(id, false) -- a new object (a load): the old one is gone
+            pup = nil
+        end
+        local ok_sp, spawned = pcall(e.ctx.call, e.ctx, "get_IsSpawn")
+        local live = st ~= nil and #st.snaps > 0 and t_now - st.last < 2.0 and st.chapter == me.chapter
+            and ok_sp and spawned and not cut and st.flags & NF_CUT == 0
+        if live and pup == nil then
+            pup = puppetize(id, e)
+        elseif not live and pup then
+            release(id, true)
+            pup = nil
+        end
+        if pup then
+            count = count + 1
+            local a, b, f = sample(st.snaps, peer_render_time(t_now, st.owner_id) or st.snaps[#st.snaps].t)
+            local pos = a.pos + (b.pos - a.pos) * f
+            pup.snap = (f >= 0.5) and b or a
+            npc.nav[pup.go_addr] = true
+            pup.pos = pos
+            if cm and pcall(cm.call, cm, WARP_SIG, e.ctx:call("get_ID"), nullable_vec3(pos), nullable_quat(a.rot:slerp(b.rot, f))) then
+                npc.stats.warps = npc.stats.warps + 1
+            end
+        end
+    end
+    for id in pairs(npc.puppets) do
+        if npc.index[id] == nil then release(id, false) end
+    end
+    for id, st in pairs(npc.states) do
+        if t_now - st.last > 10 then npc.states[id] = nil end
+    end
+    npc.stats.puppets = count
+end
+
+-- after animation: the host sends; a guest poses its puppets from the host's skeleton
+npc.late = function(t_now)
+    if not sharing() or me.go == nil then return end
+    if foes.arbiter then
+        refresh(t_now)
+        return send_npcs(t_now)
+    end
+    for _, pup in pairs(npc.puppets) do
+        local s = pup.snap
+        if s and s.j then
+            local jt = joints_of(pup.go, pup.kind)
+            if jt and jt.hash == s.hash and #jt.list == #s.j then
+                pcall(function()
+                    for i, j in ipairs(jt.list) do j:call("set_LocalRotation", s.j[i]) end
+                    if jt.hip and s.hip then jt.hip:call("set_LocalPosition", s.hip) end
+                end)
+                npc.stats.posed = npc.stats.posed + 1
             end
         end
     end
@@ -3369,6 +3850,18 @@ end
 
 -- the partner's gimmick messages, applied inside the game's GUI update
 gim.state_of, gim.contexts_of, gim.id_of = gimmick_state, gimmick_contexts, context_id
+-- these gimmicks again, whole, to one partner (the sync check's repair)
+gim.resend = function(pid, ids)
+    local q = {}
+    for _, id in ipairs(ids) do
+        local gc = gim.by_id and gim.by_id[id]
+        if gc then q[#q + 1] = gc end
+    end
+    if #q == 0 then return 0 end
+    gim.full_queues = gim.full_queues or {}
+    gim.full_queues[#gim.full_queues + 1] = { pid = pid, list = q }
+    return #q
+end
 
 gim.gui_tick = function()
     if #gim.queue == 0 or not world_shared() then return end
@@ -3643,6 +4136,7 @@ in_cutscene = function()
         local m = sdk.get_managed_singleton(T_MEDIATOR)
         local ok, v = pcall(function() return m and m:call("get_IsPlayingCutScene") end)
         cutscene_cache.v = ok and v == true
+        if cutscene_cache.v then ext.cut_last = t end
     end
     return cutscene_cache.v
 end
@@ -5478,6 +5972,19 @@ function W.decode(data)
     -- an array field that was null on the host's side comes as an empty array (as a save the game
     -- loads itself does): a new game's B800 backup had SpawnBanInfos null, and CharacterManager's
     -- restore threw on it again and again (the guest's load never ended)
+    -- Strings written into the game's objects are held for good, one per text: the game keeps them
+    -- (a character's ids, names) and a string Lua freed later crashed it when it compared them
+    -- (String.Equals in LockOnTargetDriver's scan, minutes after the world loaded: v0.16.1 logs).
+    W.strs = W.strs or {}
+    local function perm_string(v)
+        local s = W.strs[v]
+        if s == nil then
+            local ok, ms = pcall(sdk.create_managed_string, v)
+            s = ok and ms and ms:add_ref_permanent() or false
+            W.strs[v] = s
+        end
+        return s or nil
+    end
     local empty_cache = {}
     local function empty_array(ti)
         local n = normalize(types[ti] or "")
@@ -5502,7 +6009,7 @@ function W.decode(data)
             elseif fd[2] == "v" then
                 if v then pcall(vt.set_field, vt, fd[1], build_struct(fd[3], v)) end
             elseif fd[2] == "s" then
-                if v then pcall(vt.set_field, vt, fd[1], sdk.create_managed_string(v)) end
+                if v then pcall(vt.set_field, vt, fd[1], perm_string(v)) end
             else
                 local x = v and objs[v] or empty_array(fd[3])
                 if x then pcall(vt.set_field, vt, fd[1], x) end
@@ -5528,7 +6035,7 @@ function W.decode(data)
                     for i = 0, len - 1 do
                         local v = items[i + 1]
                         if v then
-                            local x = ek == "s" and sdk.create_managed_string(v) or objs[v]
+                            local x = ek == "s" and perm_string(v) or objs[v]
                             if x then pcall(function() o[i] = x end) end
                         end
                     end
@@ -5543,7 +6050,7 @@ function W.decode(data)
                     elseif fd[2] == "v" then
                         if v then pcall(o.set_field, o, fd[1], build_struct(fd[3], v)) end
                     elseif fd[2] == "s" then
-                        pcall(o.set_field, o, fd[1], v and sdk.create_managed_string(v) or nil)
+                        pcall(o.set_field, o, fd[1], v and perm_string(v) or nil)
                     else
                         pcall(o.set_field, o, fd[1], (v and objs[v]) or empty_array(fd[3]))
                     end
@@ -5758,6 +6265,7 @@ local function start_world_load()
     hook_restores()
     fresh.world_on, fresh.subs, fresh.via, fresh.load_go = true, 0, "world", me.go_addr
     fresh.restored, fresh.restore_n, fresh.own_keys = {}, {}, nil
+    fresh.continue_t, fresh.continue_n = nil, 0
     tfc:call("onContinue")
     return true
 end
@@ -5859,6 +6367,41 @@ local function read_kit()
     return kit
 end
 
+-- Weapons in our hands with no weapon object behind them can't be equipped (v0.16.1: Leon in the
+-- hospital after his things were put back). Every weapon panel gets its weapon the way the game maps
+-- it (ItemUtil.tryGetWeaponID: it10_02_000 -> arm0400) and PlayerEquipment.addWeapon makes the missing
+-- ones (checked on the stand: removeAllWeapon, then this, gave all three back and one equipped).
+-- Inside the game's GUI update.
+ext.sync_weapons = function()
+    if me.go == nil then return 0 end
+    local eq = me.go:call("getComponent(System.Type)", sdk.typeof("app.PlayerEquipment"))
+    local inv = eq and eq:get_field("_Inventory")
+    if inv == nil then return 0 end
+    ext.m_wid = ext.m_wid or sdk.find_type_definition("app.ItemUtil"):get_method("tryGetWeaponID(app.ItemID, app.WeaponID)")
+    ext.wid_buf = ext.wid_buf or ValueType.new(sdk.find_type_definition("System.UInt64"))
+    local have = {}
+    for _, w in ipairs(elements(eq:call("getWeapons")) or {}) do
+        local ok, wid = pcall(w.call, w, "get_WeaponID")
+        if ok and wid then have[wid:call("ToString")] = true end
+    end
+    local n = 0
+    for _, st in ipairs(elements(inv:call("getPanelStates")) or {}) do
+        local id = st:call("get_ItemID")
+        local buf = ext.wid_buf
+        buf:write_qword(0, 0)
+        local ok, r = pcall(ext.m_wid.call, ext.m_wid, nil, id, buf:address())
+        local p = buf:read_qword(0)
+        local wid = ok and r and p ~= 0 and sdk.to_managed_object(p) or nil
+        local name = wid and wid:call("ToString")
+        if name and not have[name] then
+            have[name] = true
+            if pcall(eq.call, eq, "addWeapon(app.WeaponID, System.Action`1<app.Arms>)", wid, nil) then n = n + 1 end
+        end
+    end
+    if n > 0 then say("%d weapon(s) in your hands had no weapon behind them: made", n) end
+    return n
+end
+
 -- make our hands hold exactly that (inside the game's GUI update)
 local function apply_kit(kit)
     if ext.lift_item_bans then pcall(ext.lift_item_bans) end
@@ -5895,6 +6438,7 @@ local function apply_kit(kit)
             end
         end
     end
+    pcall(ext.sync_weapons)
     return n
 end
 
@@ -6110,15 +6654,24 @@ local function unlock_stuck_player()
         local ou = ok_oc and oc and oc:call("get_Unit")
         if ou then
             pcall(ou.call, ou, "requestUnlockAllTargets")
-            pcall(ou.call, ou, "clearOccupyTarget", nil)
+            -- clearOccupyTarget needs a target: with nil it threw NullReferenceException (v0.16.1 logs)
+            local okt, tgt = pcall(ou.call, ou, "get_OccupyTarget")
+            if okt and tgt then pcall(ou.call, ou, "clearOccupyTarget", tgt) end
         end
     end
 end
 
 ext.fade_arm = function() fresh.fade_until = now() + 120 end
 
+ext.unlock_stuck_player = unlock_stuck_player
+
+-- Outside those 2 minutes the input lock is watched too, while the world is shared, with a longer wait:
+-- a partner's step (a fuse picked up, v0.16.1 tester in Chap3_10) can start a level flow here that locks
+-- our input until an interaction that only the partner's game had ends; the menu and the inventory still
+-- opened, the player didn't move again.
 local function fade_watch(t_now)
-    if t_now > (fresh.fade_until or 0) then
+    local armed = t_now <= (fresh.fade_until or 0)
+    if not armed and not world_shared() then
         fresh.fade_since, fresh.lock_since = nil, nil
         return
     end
@@ -6131,7 +6684,7 @@ local function fade_watch(t_now)
         fresh.fade_since, fresh.lock_since = nil, nil
         return
     end
-    if f and f:call("isAnyFadeOut") then
+    if armed and f and f:call("isAnyFadeOut") then
         fresh.fade_since = fresh.fade_since or t_now
         if t_now - fresh.fade_since > 15 then
             fresh.fade_since = nil
@@ -6154,10 +6707,10 @@ local function fade_watch(t_now)
         if up then ok_o, occ = pcall(up.call, up, "get_IsOccupiedByOther") end
         if il or pl or (ok_o and occ) then
             fresh.lock_since = fresh.lock_since or t_now
-            if t_now - fresh.lock_since > 8 then
+            if t_now - fresh.lock_since > (armed and 8 or 30) then
                 fresh.lock_since = nil
                 ext.later(unlock_stuck_player)
-                say("player input was stuck after transition: unlocked")
+                say(armed and "player input was stuck after transition: unlocked" or "player input was locked for 30 s outside a cutscene: unlocked")
             end
         else
             fresh.lock_since = nil
@@ -6301,6 +6854,27 @@ end
 
 ext.fresh_late = function(t_now)
     pump_world()
+    -- A guest that started the chapter fresh (the host's world didn't load) may hold a weapon it can't
+    -- draw: the change to it waits for good (stand, Chap3_10, 2026-12-09: Calm let go of and the change
+    -- still stuck; the cause not found). 15 s of that once settled: back to the menu once, to join again
+    -- through the host's world.
+    if ext.fresh_fallback and me.go and ext.settled() then
+        local eq = me.go:call("getComponent(System.Type)", sdk.typeof("app.PlayerEquipment"))
+        local ok, stuck = pcall(function()
+            return eq:get_field("_isChangeEquipWeapon") == true and eq:call("get_EquipWeaponID"):call("ToString") == "Invalid"
+        end)
+        if ok and stuck and not (in_cutscene and in_cutscene()) then
+            ext.fresh_stuck_since = ext.fresh_stuck_since or t_now
+            if t_now - ext.fresh_stuck_since > 15 then
+                ext.fresh_fallback, ext.fresh_stuck_since = nil, nil
+                say("your weapon can't come out in this fresh start: joining again through the host's world")
+                ext.fresh_return_to_title()
+            end
+        else
+            ext.fresh_stuck_since = nil
+        end
+        if fresh.calm_since and t_now - fresh.calm_since > 120 then ext.fresh_fallback = nil end
+    end
     -- the loaded player (not the one still there when the load began)
     if fresh.world_on and me.go ~= nil and me.chapter ~= "" and fresh.phase == "loading_world"
         and (me.go_addr ~= fresh.load_go or t_now - fresh.t > 25) then
@@ -6330,7 +6904,16 @@ ext.fresh_late = function(t_now)
         say("the host's world didn't come: starting in its chapter instead")
     end
     local on_title_now = title_controller() ~= nil
-    if fresh.phase == "loading_world" and me.go == nil and ((on_title_now and t_now - fresh.t > 35) or (t_now - fresh.t > 150)) then
+    -- the title menu now and then lets a Continue go by (the stand's host too, 2026-12-09): ask again
+    -- every 10 s while the menu is still up, before giving up on the host's world for a fresh chapter (where
+    -- story caught up as flags left the guest's weapon put away)
+    if fresh.phase == "loading_world" and me.go == nil and on_title_now and fresh.world_on
+        and t_now - (fresh.continue_t or fresh.t) > 10 and (fresh.continue_n or 0) < 3 then
+        fresh.continue_t, fresh.continue_n = t_now, (fresh.continue_n or 0) + 1
+        local tfc = title_controller()
+        if tfc and pcall(tfc.call, tfc, "onContinue") then say("the title menu didn't take Continue: again (%d)", fresh.continue_n) end
+    end
+    if fresh.phase == "loading_world" and me.go == nil and ((on_title_now and t_now - fresh.t > 45) or (t_now - fresh.t > 150)) then
         fresh.world_on = false
         if fresh.play and on_title_now then
             local play = fresh.play
@@ -6339,6 +6922,10 @@ ext.fresh_late = function(t_now)
                 if start_new_game(play[1], play[2]) then ext.fade_arm() else fresh.active, fresh.phase = false, nil end
             end)
             say("couldn't continue into host's world: starting fresh in %s instead", play[1])
+            ext.fresh_started = true
+            -- once a session: the second fresh start stays (the host's world may not load here at all)
+            ext.fresh_fallback = not ext.fresh_rejoined
+            ext.fresh_rejoined = true
         else
             fresh.active, fresh.phase = false, nil
             say("the host's world didn't load: trying again")
@@ -6508,6 +7095,50 @@ ext.check = check
 
 local function round(v) return math.floor(v * 2 + 0.5) / 2 end
 
+-- Who asked our player to be in which mental state (app.PlayerDefine.MentalState: Calm 1, Vigilance 2,
+-- ...): requests by key, kept as hashes per state; the strongest one held wins. Calm puts the weapon away
+-- and it can't be drawn. A story step that ends a calm part takes its request back, but steps caught up
+-- from the partner only set the flags: a guest that started the chapter fresh (the host's world didn't
+-- load) stayed Calm with no way to draw (stand, Chap3_10, 2026-12-09). The save carries these requests, so
+-- a guest that loaded the host's world has the host's.
+local function mental_sets()
+    local d = me.go and me.go:call("getComponent(System.Type)", sdk.typeof("app.MentalStateDriver"))
+    local dict = d and d:get_field("Unit"):get_field("_StateRequestDict")
+    local out = {}
+    for _, e in ipairs(dict and elements(dict:get_field("_entries")) or {}) do
+        local st, h = e:get_field("key"), e:get_field("value")
+        local hs = h and h:get_field("_RequestHashSet")
+        if st and hs then out[st] = hs end
+    end
+    return out
+end
+check.mental_requests = function()
+    local out = {}
+    for st, hs in pairs(mental_sets()) do
+        local keys = {}
+        for _, x in ipairs(elements(hs:get_field("_entries")) or {}) do
+            local hc, v = x:get_field("HashCode"), x:get_field("Value")
+            if hc and hc ~= 0 and v then keys[#keys + 1] = tostring(v) end
+        end
+        if #keys > 0 then out[tostring(st)] = keys end
+    end
+    return out
+end
+-- the guest lets go of the requests the host doesn't have (only that way: one the host has and we don't
+-- may come from where the host stands)
+local function mental_follow(theirs)
+    if type(theirs) ~= "table" then return 0 end
+    local n = 0
+    for st, hs in pairs(mental_sets()) do
+        local keep = {}
+        for _, k in ipairs(theirs[tostring(st)] or {}) do keep[k] = true end
+        for _, k in ipairs((check.mental_requests())[tostring(st)] or {}) do
+            if not keep[k] and pcall(hs.call, hs, "Remove(System.UInt32)", tonumber(k)) then n = n + 1 end
+        end
+    end
+    return n
+end
+
 -- our side, as plain data (inside the game's GUI update: gimmick states come from store())
 local function digest()
     local d = { chapter = me.chapter, t = os.time(), flows = {}, gims = {}, items = {}, foes = {}, puppets = {} }
@@ -6571,6 +7202,7 @@ local function digest()
         end
     end
     d.my_joints = me.joints and #me.joints or 0
+    d.mental = check.mental_requests()
     return d
 end
 
@@ -6580,7 +7212,7 @@ local function n_keys(t) local n = 0 for _ in pairs(t or {}) do n = n + 1 end re
 local function compare(a, b, who)
     -- (an empty table comes back from JSON as nothing)
     for _, k in ipairs({ "flows", "gims", "items", "foes", "puppets" }) do a[k], b[k] = a[k] or {}, b[k] or {} end
-    local out, counts = {}, { flows = 0, gims = 0, items = 0, foes = 0 }
+    local out, counts = {}, { flows = 0, gims = 0, items = 0, foes = 0, gim_ids = {}, ahead = {} }
     local function line(s) out[#out + 1] = s end
     line(string.format("sync check %s, us in %s, %s in %s", os.date("%Y-%m-%d %H:%M:%S"), tostring(a.chapter), who, tostring(b.chapter)))
     if a.chapter ~= b.chapter then line("DIFFERENT CHAPTERS: the rest compares things that can't match") end
@@ -6592,6 +7224,7 @@ local function compare(a, b, who)
     for h, v in pairs(a.flows) do
         local w = b.flows[h] or 0
         if w ~= v then fl[#fl + 1] = string.format("  flow %s: here %d, there %d", h, v, w) end
+        if v > w then counts.ahead[#counts.ahead + 1] = { tonumber(h), v } end
     end
     for h, w in pairs(b.flows) do
         if a.flows[h] == nil and w ~= 0 then fl[#fl + 1] = string.format("  flow %s: here 0, there %d", h, w) end
@@ -6629,6 +7262,7 @@ local function compare(a, b, who)
                 end
             end
             gl[#gl + 1] = string.format("  %s %s: %s", name, id:sub(1, 8), table.concat(diffs, " "))
+            if #mine == #theirs then counts.gim_ids[#counts.gim_ids + 1] = id end
         end
     end
     counts.gims = #gl
@@ -6694,6 +7328,29 @@ local function report(ours, theirs, from, why)
     check.last = c
     say("sync check (%s): %d story flows, %d gimmicks, %d items, %d enemies differ (re9coop_sync_report.txt)",
         why, c.flows, c.gims, c.items, c.foes)
+    -- The host repairs what differs: a step or a gimmick change the guest's game missed stayed missed
+    -- (v0.16.1 tester, Chap3_10: one flow 100/200 and four gimmicks for 25 minutes, the guest's controls
+    -- gone after a fuse). The guest gets the host's flows that are ahead (forward only, as a catch-up)
+    -- and the differing gimmicks whole, as on joining.
+    local st = session.status
+    if st and st.is_host and theirs.chapter == me.chapter and world_shared() then
+        local nf, ng = 0, 0
+        if cfg.story_sync then
+            for i, e in ipairs(c.ahead or {}) do
+                if i > 100 then break end
+                send_ctrl(string.pack("<Bs1I4i4", MSG.STORY_FWD, me.chapter, e[1], e[2]), from)
+                nf = nf + 1
+            end
+        end
+        if cfg.gimmick_sync and gim.resend then ng = gim.resend(from, c.gim_ids or {}) end
+        if nf + ng > 0 then
+            check.repairs = (check.repairs or 0) + 1
+            say("sync check: sent your partner %d story step(s) and %d gimmick state(s) to catch up", nf, ng)
+        end
+    elseif st and not st.is_host and theirs.chapter == me.chapter and world_shared() then
+        local ok, n = pcall(mental_follow, theirs.mental)
+        if ok and n > 0 then say("sync check: let go of %d mood request(s) the host's story had ended (weapon could stay put away)", n) end
+    end
 end
 
 local function request(why)
@@ -6749,9 +7406,11 @@ ext.check_late = function(t_now)
         return
     end
     if ext.settled and not ext.settled() then return end
-    if check.next_auto == nil then check.next_auto = t_now + 60 end
+    -- after a fresh start (the host's world didn't load) at once: the story was only caught up
+    if check.next_auto == nil then check.next_auto = t_now + (ext.fresh_started and 5 or 60) end
     if t_now >= check.next_auto and check.waiting == nil then
         check.next_auto = t_now + 300
+        ext.fresh_started = nil
         request("automatic")
     end
 end
@@ -6889,12 +7548,8 @@ fix.poll = function()
     return fix.count
 end
 
-fix.run = function()
-    ext.later(function()
-        if not may_fix() then
-            say("doors: only in the host's game or alone, outside cutscenes")
-            return
-        end
+-- holds_only: a guest lets go of its own holds (never sent); the locks are the host's to open
+local function free_all(holds_only)
         local n, opened = 0, 0
         for _, d in ipairs(stuck_doors()) do
             if d.data then
@@ -6902,7 +7557,7 @@ fix.run = function()
                 d.data:set_field("_IsMotionFollowMode", false)
                 pcall(d.data.call, d.data, "onDirty")
             end
-            local unlocked = unlock_base(d.base, d.force)
+            local unlocked = not holds_only and unlock_base(d.base, d.force)
             if d.dbl then
                 local ldd, rdd = d.dbl:get_field("_LDoorData"), d.dbl:get_field("_RDoorData")
                 for _, side in ipairs({ ldd, rdd }) do
@@ -6913,16 +7568,57 @@ fix.run = function()
                     end
                 end
                 local lbd, rbd = d.dbl:get_field("_LBaseData"), d.dbl:get_field("_RBaseData")
-                if unlock_base(lbd, d.force) then unlocked = true end
-                if unlock_base(rbd, d.force) then unlocked = true end
-                if unlock_base(d.dbl_base, d.force) then unlocked = true end
+                if not holds_only then
+                    if unlock_base(lbd, d.force) then unlocked = true end
+                    if unlock_base(rbd, d.force) then unlocked = true end
+                    if unlock_base(d.dbl_base, d.force) then unlocked = true end
+                end
                 pcall(d.dbl.call, d.dbl, "updateDoubleDoorState")
             end
             if unlocked then opened = opened + 1 end
             n = n + 1
         end
         fix.count, fix.next_t = 0, now() + 3
+        return n, opened
+end
+
+fix.run = function()
+    ext.later(function()
+        if not may_fix() then
+            say("doors: only in the host's game or alone, outside cutscenes")
+            return
+        end
+        local n, opened = free_all()
         say("freed %d stuck doors (%d you had opened before are unlocked again); save to keep it", n, opened)
+    end)
+end
+
+-- By itself, once per load (host or alone): 8 s after the player shows up and the game has settled.
+-- A save holds no scene that is playing, so a door held then is one of those old holds; left to the
+-- button, it came back on every load until the player saved after pressing it (a tester's save in
+-- Chap3_10: the nurse walked into Gm08_023 and stood there, the doors never opened again).
+fix.auto_late = function(t_now)
+    if me.go == nil then fix.auto_for = nil return end
+    local key = tostring(me.chapter) .. ":" .. tostring(me.go_addr)
+    if fix.auto_for ~= key then
+        fix.auto_for, fix.auto_at = key, t_now + 8
+        return
+    end
+    if fix.auto_at == nil or t_now < fix.auto_at then return end
+    if ext.settled and not ext.settled() then return end
+    fix.auto_at = nil
+    ext.later(function()
+        if me.go == nil or in_cutscene() then return end
+        local holds_only = not may_fix()
+        local ok, list = pcall(stuck_doors)
+        if not ok or #list == 0 then return end
+        if holds_only then
+            local held = false
+            for _, d in ipairs(list) do if d.data then held = true end end
+            if not held then return end
+        end
+        local n, opened = free_all(holds_only)
+        say("freed %d door(s) a scene had held in this save (%d unlocked again as this playthrough had opened them)", n, opened)
     end)
 end
 end)()
@@ -7507,6 +8203,45 @@ local function sync_members(st, t_now)
     if story.scene_tick and #ids > 0 then pcall(story.scene_tick, t_now) end
 end
 
+-- Direct connection (no Steam): LAN, Radmin VPN, Hamachi, ZeroTier or a forwarded UDP port. The host
+-- listens on cfg.direct_port and everyone else joins its address; the plugin passes messages between
+-- guests through the host. A direct session's "lobby ID" is the host's address packed in a number,
+-- so reconnecting works the same way.
+ext.host_direct = function()
+    if not (net and net.direct_host) then return false, "re9coop_net.dll is too old for direct connections (needs 0.4.0)" end
+    session.left, session.rj = false, nil
+    local ok = net.direct_host(cfg.direct_port, cfg.direct_name)
+    local st = net.status()
+    if ok then return true, "hosting a direct session at " .. tostring(st.direct_addr) .. " (UDP port " .. cfg.direct_port .. ")" end
+    return false, "couldn't host: " .. tostring(st.error)
+end
+-- text: "26.1.2.3", "26.1.2.3:27450", or a lobby ID (Steam's or a direct host's)
+ext.join_any = function(text)
+    if net == nil or type(text) ~= "string" then return false end
+    text = text:match("^%s*(.-)%s*$")
+    if text:match("^%d+%.%d+%.%d+%.%d+$") or text:match("^%d+%.%d+%.%d+%.%d+:%d+$") then
+        if not net.direct_join then return false end
+        session.left, session.rj = false, nil
+        cfg.direct_addr = text
+        save_cfg()
+        return net.direct_join(text, cfg.direct_name)
+    end
+    if text:match("^%d+$") then
+        session.left, session.rj = false, nil
+        return net.join(text)
+    end
+    return false
+end
+-- this PC's addresses for the others to join (VPN ones first), looked up every 10 s
+ext.direct_addrs = function()
+    local t = os.clock()
+    if ext.addr_cache == nil or t - (ext.addr_cache_t or 0) > 10 then
+        ext.addr_cache_t = t
+        ext.addr_cache = (net and net.direct_addresses) and net.direct_addresses() or {}
+    end
+    return ext.addr_cache
+end
+
 local function tick_session(t_now)
     if net == nil then return end
     local st = net.status()
@@ -7568,8 +8303,10 @@ local function tick_session(t_now)
     -- (the guest within 30 minutes, the host within 10).
     local busy = st.state == "creating" or st.state == "joining"
     if st.state == "in_lobby" then
-        if st.owner ~= "" and (cfg.last_host ~= st.owner or cfg.last_lobby ~= st.lobby or os.time() - cfg.last_t > 300) then
+        if st.owner ~= "" and (cfg.last_host ~= st.owner or cfg.last_lobby ~= st.lobby or os.time() - cfg.last_t > 300
+            or cfg.last_direct ~= (st.direct == true)) then
             cfg.last_host, cfg.last_lobby, cfg.last_was_host, cfg.last_t = st.owner, st.lobby, st.is_host, os.time()
+            cfg.last_direct = st.direct == true
             save_cfg()
         end
         session.was_in, session.rj, session.left = true, nil, false
@@ -7598,13 +8335,21 @@ local function tick_session(t_now)
         else
             rj.next, rj.tries = t_now + 6, rj.tries + 1
             if cfg.last_was_host then
-                net.host(ext.MAX_PLAYERS or 4, cfg.public_lobby and 2 or 1)
+                if cfg.last_direct and net.direct_host then
+                    net.direct_host(cfg.direct_port, cfg.direct_name)
+                else
+                    net.host(ext.MAX_PLAYERS or 4, cfg.public_lobby and 2 or 1)
+                end
             else
                 local target
-                for _, f in ipairs(net.friends() or {}) do
-                    if f.id == cfg.last_host and f.lobby ~= "" then target = f.lobby end
+                if cfg.last_direct then
+                    target = cfg.last_lobby ~= "" and cfg.last_lobby or nil
+                else
+                    for _, f in ipairs(net.friends() or {}) do
+                        if f.id == cfg.last_host and f.lobby ~= "" then target = f.lobby end
+                    end
+                    if target == nil and rj.tries % 2 == 1 and cfg.last_lobby ~= "" then target = cfg.last_lobby end
                 end
-                if target == nil and rj.tries % 2 == 1 and cfg.last_lobby ~= "" then target = cfg.last_lobby end
                 if target then net.join(target) end
             end
         end
@@ -7633,6 +8378,7 @@ local function tick_send(t_now)
             if a ~= me.weapon_go_addr then
                 me.weapon_go_addr = a
                 me.weapon_sc = wgo and wgo:call("getComponent(System.Type)", TYPE_SOUND) or nil
+                me.weapon_tr = wgo and wgo:call("get_Transform") or nil
             end
             local blob = string.pack("<Bs2s2s1fffffff", MSG_WEAPON, mesh, mat, pj, px, py, pz, rw, rx, ry, rz)
             if blob ~= me.weapon_blob then
@@ -7709,6 +8455,7 @@ re.on_pre_application_entry("UpdateBehavior", function()
         receive()
         for _, p in pairs(peers) do update_peer(p, t_now) end
         enemies_update(t_now)
+        if ext.npc then ext.npc.tick(t_now) end
         if ext.charsel_tick then ext.charsel_tick(t_now) end
         if ext.life_tick then ext.life_tick(t_now) end
         if ext.ground_tick then ext.ground_tick(t_now) end
@@ -7730,6 +8477,8 @@ re.on_application_entry("LateUpdateBehavior", function()
     if not ok then say("send error: %s", tostring(err)) end
     ok, err = pcall(enemies_late, t_now)
     if not ok then say("enemy error: %s", tostring(err)) end
+    ok, err = pcall(ext.npc.late, t_now)
+    if not ok then say("NPC error: %s", tostring(err)) end
     ok, err = pcall(world_late, t_now)
     if not ok then say("world error: %s", tostring(err)) end
     ok, err = pcall(gimmicks_late, t_now)
@@ -7746,6 +8495,10 @@ re.on_application_entry("LateUpdateBehavior", function()
     if not ok then say("co-op playthrough error: %s", tostring(err)) end
     ok, err = pcall(ext.check_late, t_now)
     if not ok then say("sync check error: %s", tostring(err)) end
+    if ext.doors_fix and ext.doors_fix.auto_late then
+        ok, err = pcall(ext.doors_fix.auto_late, t_now)
+        if not ok then say("doors error: %s", tostring(err)) end
+    end
     if ext.lobby_late then pcall(ext.lobby_late) end
 end)
 
@@ -8617,21 +9370,51 @@ local function build_lobby_rows()
         if st and (st.state == "creating" or st.state == "joining") then
             rows[#rows + 1] = {
                 id = "conn",
-                label = "Connecting to Steam Lobby...",
-                desc = "Please wait while Steam creates or joins the lobby.",
+                label = st.direct and ("Connecting to " .. tostring(st.direct_addr) .. "...") or "Connecting to Steam Lobby...",
+                desc = st.direct and "Waiting for the host to answer (same LAN / VPN network, host's session started)."
+                    or "Please wait while Steam creates or joins the lobby.",
                 dim = true,
                 action = function() end,
             }
         else
+            if st and st.state == "error" and (st.error or "") ~= "" then
+                rows[#rows + 1] = {
+                    id = "net_err",
+                    label = "Connection failed",
+                    desc = tostring(st.error),
+                    dim = true,
+                    action = function() end,
+                }
+            end
+            local steam_ok = st and st.steam
             rows[#rows + 1] = {
                 id = "host",
                 label = "Start a Session",
-                desc = "Host a new Steam co-op lobby for up to 4 players.",
+                desc = steam_ok and "Host a new Steam co-op lobby for up to 4 players."
+                    or "Steam isn't available: hosts a direct session (LAN / Radmin VPN) instead.",
                 action = function()
                     if ext.session then ext.session.left, ext.session.rj = false, nil end
-                    net.host(ext.MAX_PLAYERS or 4, cfg.public_lobby and 2 or 1)
+                    if steam_ok then
+                        net.host(ext.MAX_PLAYERS or 4, cfg.public_lobby and 2 or 1)
+                    else
+                        local _, msg = ext.host_direct()
+                        set_note(msg)
+                    end
                 end,
             }
+            if net.direct_host then
+                local addrs = ext.direct_addrs()
+                rows[#rows + 1] = {
+                    id = "host_direct",
+                    label = "Start a Direct Session (LAN / Radmin VPN)",
+                    desc = "Host without Steam: friends join " .. (addrs[1] or "your IP") .. " (UDP port " .. cfg.direct_port
+                        .. ") with Join by Clipboard. Same LAN or VPN network, or forward the port.",
+                    action = function()
+                        local _, msg = ext.host_direct()
+                        set_note(msg)
+                    end,
+                }
+            end
             if lobby.friends == nil or t_now - lobby.friends_t > 6 then
                 lobby.friends = net.friends()
                 lobby.friends_t = t_now
@@ -8666,18 +9449,16 @@ local function build_lobby_rows()
             end
             rows[#rows + 1] = {
                 id = "join_clip",
-                label = "Join by Clipboard ID",
-                desc = "Copy a friend's Lobby ID first, then click here to join immediately.",
+                label = "Join by Clipboard (Lobby ID or IP)",
+                desc = "Copy a friend's Lobby ID, or a direct host's IP (26.1.2.3 or 26.1.2.3:27450), then click here.",
                 action = function()
                     local clip_fn = (imgui and imgui.get_clipboard) or sdk.get_clipboard
                     local ok, clip = pcall(clip_fn)
-                    local cid = ok and type(clip) == "string" and clip:match("^%s*(%d+)%s*$") or nil
-                    if cid and cid ~= "" then
-                        if ext.session then ext.session.left, ext.session.rj = false, nil end
-                        net.join(cid)
-                        set_note("Joining lobby " .. cid .. "...")
+                    clip = ok and type(clip) == "string" and clip:match("^%s*(.-)%s*$") or ""
+                    if ext.join_any(clip) then
+                        set_note("Joining " .. clip .. "...")
                     else
-                        set_note("Clipboard has no numeric Lobby ID (paste it or join a Steam friend)")
+                        set_note("Clipboard has no Lobby ID or IP address (copy it first, or join a Steam friend)")
                     end
                 end,
             }
@@ -8704,25 +9485,43 @@ local function build_lobby_rows()
             desc = "Start a brand new campaign co-op run from the beginning.",
             action = function() lobby.launch_new() end,
         }
-        rows[#rows + 1] = {
-            id = "invite",
-            label = "Invite Steam Friends",
-            desc = "Open Steam Overlay to invite a friend directly into this session.",
-            action = function()
-                net.invite()
-                set_note("Opened Steam friend invite overlay")
-            end,
-        }
-        rows[#rows + 1] = {
-            id = "copy_id",
-            label = "Copy Lobby ID (" .. tostring(st.lobby) .. ")",
-            desc = "Copy Lobby ID " .. tostring(st.lobby) .. " to clipboard so a friend can join.",
-            action = function()
-                sdk.copy_to_clipboard(tostring(st.lobby))
-                ext.say("lobby ID %s copied", tostring(st.lobby))
-                set_note("Copied Lobby ID " .. tostring(st.lobby))
-            end,
-        }
+        if st.direct then
+            local addrs = ext.direct_addrs()
+            local port = tostring(st.direct_addr):match(":(%d+)$") or tostring(cfg.direct_port)
+            for i, a in ipairs(addrs) do
+                if i > 3 then break end
+                local full = a .. ":" .. port
+                rows[#rows + 1] = {
+                    id = "copy_ip" .. i,
+                    label = "Copy Your Address (" .. full .. ")",
+                    desc = "Friends copy " .. full .. " and use Join by Clipboard. Radmin VPN addresses start with 26.",
+                    action = function()
+                        sdk.copy_to_clipboard(full)
+                        set_note("Copied " .. full)
+                    end,
+                }
+            end
+        else
+            rows[#rows + 1] = {
+                id = "invite",
+                label = "Invite Steam Friends",
+                desc = "Open Steam Overlay to invite a friend directly into this session.",
+                action = function()
+                    net.invite()
+                    set_note("Opened Steam friend invite overlay")
+                end,
+            }
+            rows[#rows + 1] = {
+                id = "copy_id",
+                label = "Copy Lobby ID (" .. tostring(st.lobby) .. ")",
+                desc = "Copy Lobby ID " .. tostring(st.lobby) .. " to clipboard so a friend can join.",
+                action = function()
+                    sdk.copy_to_clipboard(tostring(st.lobby))
+                    ext.say("lobby ID %s copied", tostring(st.lobby))
+                    set_note("Copied Lobby ID " .. tostring(st.lobby))
+                end,
+            }
+        end
     else
         local ph = ext.fresh and ext.fresh.phase or nil
         local status_label = ph == "await_world" and (ext.fresh and ext.fresh.parts
@@ -8738,13 +9537,14 @@ local function build_lobby_rows()
             dim = false,
             action = function() end,
         }
+        local cid = st.direct and tostring(st.direct_addr) or tostring(st.lobby)
         rows[#rows + 1] = {
             id = "copy_id",
-            label = "Copy Lobby ID (" .. tostring(st.lobby) .. ")",
-            desc = "Copy Lobby ID " .. tostring(st.lobby) .. " to clipboard.",
+            label = (st.direct and "Copy Host Address (" or "Copy Lobby ID (") .. cid .. ")",
+            desc = "Copy " .. cid .. " to clipboard.",
             action = function()
-                sdk.copy_to_clipboard(tostring(st.lobby))
-                set_note("Copied Lobby ID " .. tostring(st.lobby))
+                sdk.copy_to_clipboard(cid)
+                set_note("Copied " .. cid)
             end,
         }
     end
@@ -9454,8 +10254,8 @@ re.on_draw_ui(function()
         return
     end
     local st = session.status or net.status()
-    if not st.steam then
-        imgui.text_colored("Steam isn't ready: " .. tostring(st.error), 0xFF4040FF)
+    if not st.steam and not st.direct then
+        imgui.text_colored("Steam isn't ready: " .. tostring(st.error) .. " (a direct connection, below, works without it)", 0xFF4040FF)
     end
     imgui.text("You: " .. net.my_name() .. "   player: " .. (me.kind ~= "" and me.kind or "-") .. "   area: " .. (me.chapter ~= "" and me.chapter or "-"))
     local rnames = { [100] = "OK", [3] = "Connecting...", [2] = "Waiting...", [-10] = "Retrying", [-101] = "Failed", [-102] = "Offline" }
@@ -9476,13 +10276,29 @@ re.on_draw_ui(function()
         end
     end
 
-    if st.state == "in_lobby" then
+    if st.state == "in_lobby" and st.direct then
+        imgui.text("Direct session (" .. (st.is_host and "you host it" or ("host " .. tostring(st.direct_addr))) .. "), "
+            .. #st.members .. " player(s)")
+        if st.is_host then
+            local port = tostring(st.direct_addr):match(":(%d+)$") or tostring(cfg.direct_port)
+            for i, a in ipairs(ext.direct_addrs()) do
+                if i > 4 then break end
+                imgui.same_line()
+                if imgui.button("Copy " .. a .. ":" .. port) then
+                    sdk.copy_to_clipboard(a .. ":" .. port)
+                    say("address %s:%s copied", a, port)
+                end
+            end
+        end
+    elseif st.state == "in_lobby" then
         imgui.text("Lobby " .. st.lobby .. ", " .. #st.members .. " player(s)")
         imgui.same_line()
         if imgui.button("Copy lobby ID") then
             sdk.copy_to_clipboard(st.lobby)
             say("lobby ID %s copied", st.lobby)
         end
+    end
+    if st.state == "in_lobby" then
         if ext.fresh_hold and ext.fresh_hold() and me.go ~= nil then
             imgui.text_colored("CO-OP PAUSED: you joined while your own save is loaded.", 0xFF4090FF)
             imgui.text_colored("Join from the Main Menu to load the host's world (your saves stay untouched).", 0xFF4090FF)
@@ -9500,7 +10316,7 @@ re.on_draw_ui(function()
                 or (ext.fresh.title and "Connecting to host..." or "Wait at Main Menu to join fresh...")
             imgui.text_colored(st_txt, 0xFF80FFFF)
         end
-        if imgui.button("Invite friends (Steam overlay)") then net.invite() end
+        if not st.direct and imgui.button("Invite friends (Steam overlay)") then net.invite() end
         if not (ext.fresh_hold and ext.fresh_hold()) then
             imgui.same_line()
             if imgui.button("Teleport to partner") then say("%s", teleport_to_partner()) end
@@ -9558,8 +10374,30 @@ re.on_draw_ui(function()
         if changed then ui.join_id = v end
         imgui.same_line()
         if imgui.button("Join by ID") and ui.join_id ~= "" then
-            session.left, session.rj = false, nil
-            net.join(ui.join_id)
+            if not ext.join_any(ui.join_id) then say("not a lobby ID or an IP address: %s", ui.join_id) end
+        end
+        if net.direct_host then
+            imgui.separator()
+            imgui.text("Direct connection, no Steam needed: LAN, Radmin VPN, Hamachi, ZeroTier, or a forwarded UDP port")
+            local addrs = ext.direct_addrs()
+            imgui.text("Your addresses: " .. (#addrs > 0 and table.concat(addrs, ", ") or "?") .. "   (Radmin VPN: 26.x.x.x)")
+            local cpp, vpp = imgui.input_text("UDP port (host)", tostring(cfg.direct_port))
+            if cpp then
+                local n = tonumber(vpp)
+                if n and n >= 1024 and n <= 65535 then cfg.direct_port = math.floor(n) save_cfg() end
+            end
+            local cn, vn = imgui.input_text("Your name (empty: Steam or Windows name)", cfg.direct_name)
+            if cn then cfg.direct_name = vn save_cfg() end
+            if imgui.button("Host a direct session") then
+                local _, msg = ext.host_direct()
+                say("%s", msg)
+            end
+            local ca, va = imgui.input_text("Host's address", cfg.direct_addr)
+            if ca then cfg.direct_addr = va save_cfg() end
+            imgui.same_line()
+            if imgui.button("Join by address") then
+                if not ext.join_any(cfg.direct_addr) then say("not an IP address: %s", cfg.direct_addr) end
+            end
         end
     end
 
@@ -9632,6 +10470,10 @@ re.on_draw_ui(function()
     if stuck > 0 then
         imgui.text_colored(string.format("%d door(s) here are held by a scene that isn't playing: they can't be pushed open.", stuck), 0xFF40C0FF)
         if imgui.button("Free stuck doors") then ext.doors_fix.run() end
+    end
+    if imgui.button("Unstick my controls") and ext.unlock_stuck_player then
+        ext.later(ext.unlock_stuck_player)
+        say("your controls: input locks let go")
     end
 
     imgui.separator()

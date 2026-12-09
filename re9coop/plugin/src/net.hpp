@@ -39,6 +39,8 @@ struct Status {
     bool is_host{false};
     bool loopback{false};
     bool steam{false};
+    bool direct{false};         // a direct (IP) session, not Steam
+    std::string direct_addr;    // its host's address, "26.1.2.3:27450"
     std::uint64_t send_fail{0}; // sends Steam refused (a full queue, a broken session)
     int last_send_err{0};       // last non-OK EResult from SendMessageToUser
     int relay_avail{0};         // ESteamNetworkingAvailability (100=current, 3=attempting, <0=failed)
@@ -75,5 +77,12 @@ void set_loopback(bool enabled, int delay_ms);
 constexpr std::uint64_t kLoopbackPeer = 1;
 
 const char* state_name(State s);
+
+// Direct connection (LAN / Radmin VPN / forwarded port), no Steam needed: see direct.hpp.
+// join() above also takes an address id (a host's "lobby id" in direct mode).
+bool direct_host(int port, const std::string& name); // name "" = Steam name or Windows user name
+bool direct_join(const std::string& addr, const std::string& name);
+std::vector<std::string> direct_addresses();
+bool is_direct();
 
 } // namespace net

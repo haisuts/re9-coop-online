@@ -10,3 +10,4 @@ dist/
 __pycache__/
 tools/luacheck/obj/
 tools/luacheck/*.exe
+tools/direct_test/obj/

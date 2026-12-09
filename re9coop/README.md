@@ -1,6 +1,7 @@
-# RE9 Co-op (Online) — v0.16.1
+# RE9 Co-op (Online) — v0.17.0
 
 Online co-op mod (up to **4 players**) for **Resident Evil Requiem** (Steam) using Steam lobbies and Steam's peer-to-peer relay (`ISteamNetworkingMessages`). No port forwarding or VPN required.
+Also playable **without Steam's lobbies** over a LAN or a virtual LAN such as **Radmin VPN** (direct connection by IP).
 
 > **Community & Support (EN / RU):** Join the [**RE9 Co-op (Online) Discord**](https://discord.gg/pg3xxpKk9q) to find co-op partners, get setup help, and follow updates.
 > **Nexus Mods:** https://www.nexusmods.com/residentevilrequiem/mods/3351
@@ -12,15 +13,15 @@ Inspired by *RE2 Co-op: HUNK* (Nexus Mods #2938); written completely from scratc
 ## Requirements
 
 - **Resident Evil Requiem** (Steam version, PC)
-- **Steam** running with Steam Overlay enabled (for Steam invites)
-- Both players must use the **exact same mod version** (`v0.16.1`)
+- **Steam** running with Steam Overlay enabled (for Steam invites); not needed for a direct connection (LAN / Radmin VPN)
+- Both players must use the **exact same mod version** (`v0.17.0`)
 - Everything else needed (`dinput8.dll` REFramework nightly `01432`, Lua mod script, and `re9coop_net.dll`) is included in the release ZIP.
 
 ---
 
 ## Installation (All Players)
 
-1. Download **`RE9_Coop_Online_v0.16.1.zip`** from the [GitHub Releases page](https://github.com/haisuts/re9-coop-online/releases/latest).
+1. Download **`RE9_Coop_Online_v0.17.0.zip`** from the [GitHub Releases page](https://github.com/haisuts/re9-coop-online/releases/latest).
 2. Open your **Resident Evil Requiem** installation folder (the folder containing `re9.exe`, typically `...\steamapps\common\RESIDENT EVIL requiem BIOHAZARD requiem`).
 3. Extract the ZIP directly into that folder and allow folders/files to merge:
    - `dinput8.dll` — REFramework nightly build `01432` (commit `d052e8f`), unmodified. Replaces an older `dinput8.dll` if you already have REFramework installed.
@@ -54,6 +55,18 @@ Select **`Co-op`** directly from RE9's **Main Menu** (added as a separate entry 
 3. Once the host launches a save or New Game, your game receives the host's compressed world snapshot over Steam P2P and spawns you next to the host.
 4. If you spawn far apart, use **`Teleport to partner`** in the `Insert` menu.
 
+### Without Steam: Direct Connection (LAN / Radmin VPN)
+
+Play over a LAN, a virtual LAN (**Radmin VPN**, Hamachi, ZeroTier, Tailscale) or a forwarded UDP port; no Steam lobby or Steam relay needed.
+
+1. Everyone joins the same network (e.g. one **Radmin VPN** network: its addresses start with `26.`).
+2. **Host:** Main Menu → **`Co-op`** → **`Start a Direct Session (LAN / Radmin VPN)`** → **`Copy Your Address`** (e.g. `26.12.34.56:27450`) and send it to your friends. Then **`Continue Last Save`**, **`Load Save...`** or **`New Game`** as usual.
+3. **Guests:** copy the host's address, then Main Menu → **`Co-op`** → **`Join by Clipboard (Lobby ID or IP)`**.
+   - Or in the `Insert` menu: **`Host's address`** → **`Join by address`**.
+4. Windows may ask to let the game through the firewall the first time the host starts: **allow it** (private networks). If guests get *no answer from the host*, allow `re9.exe` for **UDP port 27450** in Windows Defender Firewall (the port can be changed in the `Insert` menu).
+
+Up to 4 players. All traffic goes through the host's PC, so only the host needs to be reachable. Every player still needs the same mod version.
+
 ### Continuing a Co-op Run on Another Day
 1. **Host:** Launch the game, click **Continue** to load your save, and click **`Host a co-op session`**.
 2. **Guest:** Launch the game, stay at the **Main Menu**, and join the host's lobby.
@@ -85,11 +98,14 @@ Select **`Co-op`** directly from RE9's **Main Menu** (added as a separate entry 
 
 ## Troubleshooting
 
-- **`not a RE9 co-op lobby` / `host runs another mod version`**: Both players must be on the exact same mod version (`v0.16.1`).
+- **`not a RE9 co-op lobby` / `host runs another mod version`**: Both players must be on the exact same mod version (`v0.17.0`).
 - **Friend doesn't see the session**: Enable **`Anyone with the ID can join`** on the host and connect via **`Copy lobby ID`** → **`Join by ID`**.
 - **Steam invites don't open / fail**: Make sure the Steam Overlay is enabled in Steam settings for Resident Evil Requiem.
 - **Port forwarding**: Not required; traffic goes over Steam's `ISteamNetworkingMessages` relay / direct P2P.
-- **Doors stuck closed in an existing save (`Chap3_10` / double doors)**: Open **`Insert`** → **`RE9 Co-op (online)`** and click **`Free stuck doors`**, then save at the next checkpoint/typewriter.
+- **Direct connection: "no answer from 26.x.x.x:27450"**: Check both PCs are in the same Radmin VPN / LAN network, the host has started the direct session, and Windows Firewall allows `re9.exe` (UDP 27450) on the host.
+- **`[Missing file] Character/ch/ch02/...pfb` messages on screen**: Fixed in v0.17.0 (the mod no longer probes prefab names that don't exist). They were harmless and not caused by the game's region.
+- **Doors stuck closed in an existing save (`Chap3_10` / double doors, the nurse stops at a door)**: Since v0.17.0 the mod frees them by itself a few seconds after loading. If one is still shut, open **`Insert`** → **`RE9 Co-op (online)`** and click **`Free stuck doors`**, then save at the next checkpoint/typewriter.
+- **Can't move, but the menu and inventory open**: wait 30 s (the mod lets go of the lock by itself) or click **`Unstick my controls`** in the same menu.
 - **Script crash when clicking "Reset scripts"**: Do not use REFramework's *Reset scripts* button while co-op is active; restart the game instead.
 - **Logs & diagnostics**: Check `re2_framework_log.txt` in the game folder and `reframework/data/re9coop_sync_report.txt` from both players when debugging issues.
 
@@ -115,6 +131,7 @@ Delete the following files from your Resident Evil Requiem folder:
 
 ## Changelog Highlights
 
+- **v0.17.0 (`PROTO 21`, `net 0.4.0`)**: **NPC companions are shared** (the host's game runs them, e.g. the Chap3_10 nurse; guests see the host's, walking through the same doors); **Direct connection without Steam** (LAN / Radmin VPN / Hamachi / ZeroTier / forwarded UDP port, up to 4 players, reliable in-order delivery with resends, host relays between guests); fixed a guest crash minutes after loading the host's world (strings written into the game's restored objects were freed by Lua: `String.Equals` in `LockOnTargetDriver`); removed the on-screen `[Missing file] ...ch0200_XX_YYY.pfb` warnings (part prefab probing); fixed the `clearOccupyTarget` `NullReferenceException` in the stuck-input recovery. Leon's weapons that showed in the inventory but couldn't be equipped are made again; the sync check now repairs what differs (the host sends the guest the story steps and gimmick states it missed); input locks are watched the whole session (and **Unstick my controls** in the menu); the partner's kills wait until a cutscene here is over (a host crash after a skip); doors a scene held in old saves (Chap3_10 nurse) are freed by themselves on every load. The partner's weapon on their character shows on the right joint again (it went to the hand with the hip's offset: invisible or at an odd angle). Its slide, trigger and magazine now move when the partner shoots and reloads. The copy's weapon no longer goes missing or sinks into the palm. A guest that couldn't load the host's world (the menu ignored Continue) no longer gets stuck without a weapon: Continue is retried, and a stuck guest joins again once.
 - **v0.16.1 (`PROTO 20`)**: Fixed guests on `fresh_join` / New Game spawning into a previous chapter (`Chap3_10`/`Chap3_01`) or retaining stale `me.chapter` across `requestReset`/`onNewGame`, prevented premature `skip_cutscene` + `story.follow` chapter jumps mid-setup, added stuck fade & input/occupy lock recovery (`fade_watch` + `unlock_stuck_player`), prevented stale later-chapter co-op inventory snapshots (`re9coop_coop_<host>.json`, e.g. Hotel `Chap3_01`) from restoring into New Game / earlier chapters (`load_kit` chapter guard), and added automatic `PLAY_KIT` fallback for guests entering Leon's chapters (`User01`) with an empty inventory.
 - **v0.16.0 (`PROTO 20`)**: Expanded online co-op & Main Menu 3D Lobby to **up to 4 players** (`MAX_PLAYERS = 4`, multi-peer enemy ownership arbitration, per-peer initial sync, and multi-partner `"Give a hand"` revive); fixed `TitleDioramaControllerV2` DepthOfField/MotionBlur lobby blurring and `UI1010` button lock after clicks; fixed Grace lobby T-pose (`IDLE_PRESETS.cp_A100`); fixed `Chap3_10` Leon Chainsaw (`Gm99_086`) vanishing on grenade/pickup; fixed Marie (`cp_C100`) & Stalker (`cp_B800`) puppet animations and pop-ins; fixed door angle streaming, `GmDoubleDoorV3` sync, **`Free stuck doors`** for double/event doors (`Gm08_022`/`Gm08_023`), and NPC auto-opening of unlocked doors (`ext.npc_doors_late`); fixed `Chap3_01` Grace->Leon inventory wipe & `InvalidOperationException` guards.
 - **v0.15.0 (`PROTO 19`)**: Native **`Co-op`** entry directly inside RE9's Main Menu (`UI1010` + dedicated 3D studio stage, preserving `Store`), **`Give to partner`** inside the in-game Inventory context menu (`UI2200`), and native 3D world **`Give a hand`** revive prompt (`UI2010` + hold Interact).

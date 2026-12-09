@@ -24,7 +24,7 @@ extern "C" {
 
 #include "net.hpp"
 
-#define RE9COOP_NET_VERSION "0.3.3"
+#define RE9COOP_NET_VERSION "0.4.0"
 
 namespace {
 
@@ -86,7 +86,42 @@ int l_host(lua_State* L) {
 }
 
 int l_join(lua_State* L) {
+    // a direct address as text ("26.1.2.3:27450") or a lobby id (Steam's, or a packed address)
+    if (lua_type(L, 1) == LUA_TSTRING) {
+        const std::string s = lua_tostring(L, 1);
+        if (s.find('.') != std::string::npos) {
+            lua_pushboolean(L, net::direct_join(s, ""));
+            return 1;
+        }
+    }
     lua_pushboolean(L, net::join(arg_id(L, 1)));
+    return 1;
+}
+
+// direct_host(port, name) -> ok
+int l_direct_host(lua_State* L) {
+    const char* name = lua_tostring(L, 2);
+    lua_pushboolean(L, net::direct_host(arg_int(L, 1, 0), name ? name : ""));
+    return 1;
+}
+
+// direct_join("ip[:port]", name) -> ok
+int l_direct_join(lua_State* L) {
+    const char* addr = lua_tostring(L, 1);
+    const char* name = lua_tostring(L, 2);
+    lua_pushboolean(L, addr != nullptr && net::direct_join(addr, name ? name : ""));
+    return 1;
+}
+
+// direct_addresses() -> { "26.12.34.56", "192.168.1.5", ... } (VPN addresses first)
+int l_direct_addresses(lua_State* L) {
+    const auto list = net::direct_addresses();
+    lua_createtable(L, (int)list.size(), 0);
+    int i = 0;
+    for (auto& a : list) {
+        lua_pushlstring(L, a.data(), a.size());
+        lua_rawseti(L, -2, ++i);
+    }
     return 1;
 }
 
@@ -124,6 +159,8 @@ int l_status(lua_State* L) {
     set_bool(L, "is_host", s.is_host);
     set_bool(L, "loopback", s.loopback);
     set_bool(L, "steam", s.steam);
+    set_bool(L, "direct", s.direct);
+    set_str(L, "direct_addr", s.direct_addr);
     lua_pushinteger(L, (lua_Integer)s.send_fail);
     lua_setfield(L, -2, "send_fail");
     lua_pushinteger(L, (lua_Integer)s.last_send_err);
@@ -334,6 +371,9 @@ void register_lua(lua_State* L) {
         {"recv", l_recv},
         {"set_loopback", l_set_loopback},
         {"pending_join", l_pending_join},
+        {"direct_host", l_direct_host},
+        {"direct_join", l_direct_join},
+        {"direct_addresses", l_direct_addresses},
         {"compress", l_compress},
         {"decompress", l_decompress},
         {"dev_dump_types", l_dev_dump_types},

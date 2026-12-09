@@ -1102,3 +1102,117 @@ From the logs of two real sessions (2026-10-18 v0.11.0 and 2026-10-20 v0.12.6; t
 - [ ] v0.3: host-authoritative enemies (`CharacterManager:get_EnemyContextList()`), client damage
       forwarded to host.
 - [ ] v0.4: doors / pickups / chapter flow follow the host.
+
+## v0.17.0 (2026-12-09) — Direct connection (LAN / Radmin VPN), shared NPCs, JP-tester crash & "Missing file" fixes (`PROTO 21`, net `0.4.0`)
+
+- **Tester report (Japanese Steam version, v0.16.1, 2026-12-09):** host + guest logs and sync reports.
+  - **`[Missing file] Character/ch/ch02/0200/15/ch0200_15_000.pfb ...` on screen**: REFramework's overlay for every
+    path `Puppet.new` probed (`prefab_candidates`: `<var>0`, `000`, `001..012`). Not regional: the slots without a
+    `_000` prefab (Grace 15/45/48, Leon 08/41/44, ch0150-0153 08/09; from `_deps/lists/RE9_STM_Release.list`) and mesh
+    variants like `40/03` -> `_030` simply don't exist. Now `_000` (or the known first prefab of those slots) comes
+    first and a missing path is remembered (`Puppet.pfb_missing`) and never tried again.
+  - **Guest crash `c0000005` at 22:43:27** (15 min after "loading the host's world again", 20 s after going down):
+    `System.String.Equals` called from `app.LockOnTargetDriver.onUpdateScanPhase`. `W.decode` wrote
+    `sdk.create_managed_string` results into the restored objects (CharacterManager and the other managers) without
+    a reference the game keeps; Lua's GC freed them later. Same failure as the per-call empty arrays of v0.12.6.
+    Strings are now made once per text and held for good (`perm_string`, `add_ref_permanent`). Not verified in game
+    yet (needs a long session after a world load).
+  - **`CharacterOccupyBlackboardUnit.clearOccupyTarget` NullReferenceException (guest, 22:15:29)**: the stuck-input
+    recovery passed `nil`; it now passes `get_OccupyTarget()` and only when there is one.
+  - Host `via.Joint.get_LocalPosition` / `GameObject.get_Transform` InvalidOperationException at 22:27:45: puppet joints
+    read the frame the scene changed, inside `pcall` (logged by REFramework, harmless).
+  - **Leon's weapons in the inventory that couldn't be equipped** (hospital, after the kit restore): the restore
+    added item panels with no `PlayerEquipment` weapon behind them. `ext.sync_weapons` (end of `apply_kit`) maps each
+    panel's ItemID to its WeaponID (`app.ItemUtil.tryGetWeaponID(app.ItemID, app.WeaponID)`: the out param holds an
+    object pointer, read with `read_qword(0)` + `sdk.to_managed_object`) and calls
+    `PlayerEquipment.addWeapon(app.WeaponID, Action<app.Arms>)` for the missing ones (`addInventoryWeapon` and
+    `setup` did not make them). Stand: after `removeAllWeapon` on the guest, `sync_weapons` made 3 of 3
+    (arm0007/0300/0400; they show up the next frame).
+  - **Chap3_10 differences that stayed (flow 2361143535 100/200, `Gm11_001_01._IsInteractable`, lamps
+    `_LightCoopIndex`) for 25 min:** a step or a gimmick change the guest's game missed was never sent again. The
+    sync check now repairs: when the host answers (or asks), it sends the guest its flows that are ahead
+    (`STORY_FWD`, forward only) and the differing gimmicks whole (`gim.resend`, the join-time queue). Stand: guest
+    flow set back 300 -> 200 and a lamp changed by hand (sent nowhere); one sync check -> host "sent your partner 1
+    story step(s) and 1 gimmick state(s)", guest back at 300 and the lamp at the host's values, next check 0 / 0.
+  - **Controls lost after the fuse (menu and inventory still worked):** not reproduced (the fuse `it60_00_040` lies
+    on an upper floor the stand couldn't reach by warp). The input-lock watchdog (`LevelFlowManager` interact / pause
+    lock, `IsOccupiedByOther`) only ran for 2 minutes after a scene change the mod made; it now runs the whole shared
+    session too and lets go after 30 s outside cutscenes, and the Insert menu has **Unstick my controls**.
+- **Host crash `c0000005` on the stand (2026-12-09, 5 s after a cutscene skip in Chap3_10):** `apply_damage` from the
+  partner's kill -> `HitPoint.addDamageHitPoint` -> `Cp_B000Updater.onDeadEquip` -> `Equipment.removeWeapon` ->
+  `MeshController.transmissionPropertyChanged` -> `List<ITimelineEventActorItem>.get_Count`: the doctor of the scene
+  was still being taken out of it. The partner's damage and kills (`apply_damage`, `kill_step`, `requestKill` of a
+  dead one) now wait while a cutscene plays here and for 5 s after (`ext.cutscene_near`; kills try again).
+- **Doors in Chap3_10 shut again on every load, the nurse (cp_E600) stopped at Gm08_023:** the player's save holds
+  the old scene holds (`Gm01_174/175 _IsConstMode` + locks, see v0.16.0); "Free stuck doors" fixed them only until
+  the next load without a save. Now `ext.doors_fix.auto_late` frees them once per load, 8 s after the game settles:
+  the host (or alone) the v0.16.0 way, a guest only its own holds (never sent; the locks come from the host). Stand:
+  host "freed 3 door(s) ... (2 unlocked again)", guest freed its 3 holds, the doors matched, the guest's nurse
+  walked through Gm08_022 and Gm08_023 by herself.
+- **Shared NPC companions (`ext.npc`, `MSG.NPC` 47 on the enemy channel, `PROTO 21`, `cfg.npc_sync`):** each game
+  used to run its own nurse (stand: host's by the elevator, guest's leading the guest to Gm08_023). Now the host's
+  game runs every NPC of `CharacterManager.<NPCContextList>` and sends it 15 times a second to the players in its
+  chapter: place, facing, `NavigationSupporter` state / direction, and its skeleton with a hash of the joint names
+  (cp_E600: 78 joints). A guest's copy with a fresh state becomes a puppet: `set_ai` off plus `NPCActionDriver`,
+  `CharacterRoleActionDriver`, `NPCLockOnTargetDriver`; warped (`requestWarp`) before animation, posed after it.
+  In a cutscene (either side) or with no word from the host for 2 s, it gets its own AI back.
+  - Doors: a puppet pushes none (`ext.npc_doors_late` skips it; its pushes fought the host's angles and swung
+    Gm08_023's leaves the other way). The guest's copies of doors the nurse went through swung shut by themselves
+    once the host's angle stopped coming, while the host's nurse kept hers open: a door drive with a puppet within
+    2.5 m holds the host's angle until the host's door moves again; when the host's game locks the door behind her
+    (Gm08_023: ActionTypeLock + lock, a locked door's angle isn't sent) the guest's is shut too.
+  - Stand (Chap3_10, 4 runs): guest standing next to the nurse, host away -> both nurses stay at (18.4, 51.5);
+    host walks up -> both lead to (29.6, 61.5), through Gm08_022 and Gm08_023 to (44.8, 61.4) / (50.4, 63.4), the
+    same place in both games within 0.3 m; door leaves Gm01_172..175 the same in both at the end. Guest: 1 puppet,
+    ~1300 states received, warped and posed every frame, no errors. Not tested: cutscenes with the nurse, NPCs in
+    other chapters, 3-4 players.
+- **The partner's weapon on their copy: not seen, or at an odd angle ("broken animation", user on the stand):**
+  `Puppet:set_weapon` looked the weapon's parent joint up in `self.jmap`, a list by joint number, with the joint's
+  name, so it was never found and every weapon went to `R_Wep` with the local offset it had from its own joint. A
+  weapon that isn't in the hand (Leon's hatchet `arm0300` / `wp4000` on `C_HipWepChainA_0_1`, a pistol coming out of
+  the holster on `R_Prop_Hip_A`) stuck out of the copy's hand or sat inside its body. Now the joint is looked up by
+  name (`self.jnames`, the copy's 84 joints include `R_Prop_Hip_A`, `C_HipWepChainA_0_1`, `L_Wep`); a joint the copy
+  doesn't have puts the weapon in the hand with no offset.
+- **The copy's weapon now moves its own parts (slide, trigger, magazine, cartridges):** the weapon is a bare mesh
+  with the same bones as the real one (22 for `wp0111`, 26 for `wp0102`, 4 for `wp4000`) that stayed in their rest
+  pose. Each pose (`msg_pose`) now ends with the weapon bones that are off the pose they had when the weapon came
+  into the hand, and for 1 s after one goes back (`me.weapon_bones`: marker `0x57`, bone count, then index,
+  position in 0.1 mm, rotation); the copy sets them (`Puppet:set_weapon_bones`) when its weapon has as many bones,
+  and puts the ones no longer sent back to rest. A still weapon adds nothing to the pose. The copy's weapon gets
+  its bones only once it has been drawn on screen (none before: it waits). Stand: the guest fired three shots and
+  reloaded; on the host's copy the slide went back (z 0.0644 -> 0.0375), the trigger turned (x 0.153, 0.125) and
+  3-6 bones moved during the reload, 22/22 bones.
+- **The copy's weapon was missing or sunk into the palm:**
+  - The guest saw no weapon on the host's copy. The model made for the copy while the host's world loaded never
+    loaded (`MaterialNum` 0, no bones). The copy now takes our own loaded model when we carry the same weapon,
+    and a weapon with no bones after 2 s is made again (up to 3 times).
+  - The host saw the guest's weapon deep in the palm. The pose carries only rotations, and the animation moves
+    the weapon's joint `R_Wep` by about 8 cm (`-0.073,0.037,-0.005` for the pistol). The weapon-bone block of the
+    pose (`0x57`) now starts with that joint's position, and the copy sets it.
+  - Stand, normal join: both copies 22 bones, `R_Wep` within 1 mm of the real one, pistol in hand both ways.
+- **The guest couldn't draw a weapon after a fresh start:**
+  - The title menu now and then ignores Continue (the stand's host too). After 35 s the guest gave up on the
+    host's world and started the chapter fresh. The story steps caught up from the host only set flags, so the
+    opening's `Calm` mood request (`MentalStateDriver`, weapon put away) stayed, and the change to the pistol
+    hung (`PlayerEquipment._isChangeEquipWeapon` true, `EquipWeaponID` Invalid).
+  - Continue is now asked again every 10 s, up to 3 times, before the fallback (45 s).
+  - The sync check carries the mood requests. The guest lets go of the ones the host no longer has, and after a
+    fresh start the first check runs at 5 s instead of 60.
+  - With `Calm` gone the change still hung there: a second cause, not found. As a way out, a guest whose weapon
+    stays stuck for 15 s after a fresh start goes back to the menu once and joins again through the host's world.
+    Not tested on the stand: the fresh start didn't come up again.
+- **Direct connection (no Steam): `re9coop_net` 0.4.0, `direct.cpp`:** UDP to the host's address (default port
+  27450). JOIN/WELCOME/REFUSE, roster every second, PING/PONG, DATA with per-link reliable sequence numbers, ACKs
+  (in-order up to + early ones), resends (150 ms + 2x ping, window 384), messages split into 1150-byte pieces sent as
+  consecutive reliable datagrams; the host relays guest -> guest messages (src kept). Up to 3 guests, 15 s timeout.
+  A direct host's "lobby id" is `0xD1 << 56 | ip << 16 | port`, so `net.join(id)`, Copy/Join by Clipboard and the
+  reconnect code work unchanged; `net.join("26.1.2.3:27450")` also works. Our id in direct mode is a random number
+  kept in `reframework/data/re9coop_direct_id.txt` (two games on one Steam account are still two players).
+  - Lua: `ext.host_direct`, `ext.join_any`, `ext.direct_addrs`; title lobby rows `Start a Direct Session (LAN /
+    Radmin VPN)`, `Join by Clipboard (Lobby ID or IP)`, `Copy Your Address`; Insert menu section with port, name,
+    address; `Start a Session` falls back to a direct session when Steam isn't available; `cfg.last_direct` for
+    reconnecting.
+  - Offline test `tools/direct_test` (host + 2 guests on 127.0.0.1, 15 % of datagrams dropped): all three PASS —
+    300/300 numbered reliable messages in order each way and guest -> guest through the host, a 300 KB message intact.
+  - Checks: `luacheck` ok, `globals_check` ok, `test_owner_decision` 34/34. In-game test of the direct mode on the
+    two-game stand: not done yet.
