@@ -16,8 +16,8 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.0"
-local PROTO = 21
+local VERSION = "0.17.1"
+local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
 
@@ -399,7 +399,7 @@ local MSG_STORY = 21
 local MSG = { BOX = 22, SAVE = 23, GIMMICK_TRIGGER = 24, REVIVE = 25, RESCUE = 26, RECIPES = 27,
     CUTSCENE = 28, LOADED = 29, STORY_FWD = 30, DROP = 31, DROP_TAKEN = 32, PLAY_REQ = 33, PLAY = 34, KIT = 35, WORLD = 36, CHECK_REQ = 37, CHECK = 38,
     BODY_SOUND = 39, DOOR_ANGLE = 41, GIM_JOINT = 42, SCENE = 43, CUT_PLAY = 44, ENEMIES_DEAD = 45, LOBBY = 46,
-    NPC = 47 }
+    NPC = 47, NPC_OWNERS = 48 }
 local FLAG_CUTSCENE = 64
 local FLAG_DOWN, FLAG_GRABBED = 128, 256
 -- 512 (written as a number where used: the main chunk is at its 200 locals): off the ground, falling or
@@ -1261,6 +1261,8 @@ local function receive()
         stats.rx, stats.rx_bytes = stats.rx + 1, stats.rx_bytes + #m.data
         if string.byte(m.data, 1) == MSG.NPC then
             if ext.npc then ext.npc.recv(m.from, m.data, t_now) end
+        elseif string.byte(m.data, 1) == MSG.NPC_OWNERS then
+            if ext.npc then pcall(ext.npc.recv_owners, m.from, m.data) end
         elseif enemy_recv then
             enemy_recv(m.from, m.data, t_now)
         end
@@ -2160,6 +2162,18 @@ local function enemies_tick(t_now)
             local pos = a.pos + (b.pos - a.pos) * f
             if foes.test and foes.test.offset then pos = pos + foes.test.offset end
             pcall(cm.call, cm, WARP_SIG, pup.e.ctx:call("get_ID"), nullable_vec3(pos), nullable_quat(a.rot:slerp(b.rot, f)))
+            -- one health for everyone: our copy follows the owner's (it used to keep its full health until
+            -- the enemy changed hands, so whatever this game reads off it - weak states, a hit's reaction,
+            -- the death once it comes to us - saw a fresh enemy). Down only, never to 0: the owner's death
+            -- comes over on its own (F_DEAD) and plays here the game's way.
+            if st.hp and st.hp > 0 and t_now >= (pup.hp_t or 0) then
+                pup.hp_t = t_now + 0.25
+                local okh, cur = pcall(function() return pup.e.ctx:call("get_HitPoint"):call("get_CurrentHitPoint") end)
+                if okh and type(cur) == "number" and cur > st.hp then
+                    apply_damage(pup.e, 0, cur - st.hp, false, false)
+                    foes.stats.hp_synced = (foes.stats.hp_synced or 0) + 1
+                end
+            end
         end
     end
     foes.stats.puppets = count
@@ -2609,6 +2623,7 @@ world.item_category = item_category
 world.PERSONAL = PERSONAL
 
 sdk.hook(M_ITEM_PICKED, function(args)
+    world.picked_t = now() -- (a key item picked up is no story's second copy: see fresh.dedupe_keys)
     if world.applying or not world_shared() or (sdk.to_int64(args[3]) & 1) == 0 then return end
     if cfg.pickups_for_both then return end
     local core = sdk.to_managed_object(args[2])
@@ -2816,7 +2831,11 @@ end)()
 -------------------------------------------------------------------------------------------------
 -- NPCs (CharacterManager.<NPCContextList>, e.g. the nurse cp_E600 in Chap3_10) have the same scene
 -- GUID in every game, like enemies. Each game used to run its own copy: the host's nurse waited by the
--- elevator while the guest's led the guest to the doors. Now the host sends every spawned NPC 15 times
+-- elevator while the guest's led the guest to the doors. Ownership (PROTO 22): like an enemy, an NPC is
+-- run by the player nearest to it (the lobby owner decides twice a second, 3 m of hysteresis, never a
+-- downed player, not during a cutscene; MSG.NPC_OWNERS). It leads, waits for and reacts to that player,
+-- so a guest who walks ahead takes the NPC along (it used to wait for the host's player only: FF_01, the
+-- mother came back down the stairs each time the host did). The owner sends it 15 times
 -- a second on the enemy channel (MSG.NPC: place, facing, its NavigationSupporter state and direction,
 -- and its skeleton with a hash of the joint names). A guest's copy with a fresh state from the host
 -- becomes a puppet: its AI (think, lock-on, turn, out of area, NPCActionDriver, RoleAction) is off, it
@@ -2831,6 +2850,8 @@ local T_NS = sdk.typeof("app.NavigationSupporter")
 local T_OFF = { sdk.typeof("app.NPCActionDriver"), sdk.typeof("app.CharacterRoleActionDriver"),
     sdk.typeof("app.NPCLockOnTargetDriver") }
 local npc = { index = {}, index_t = 0, index_chapter = "", states = {}, puppets = {}, nav = {}, next_send = 0,
+    owner = {}, owner_chapter = "", next_arbitrate = 0, -- id -> owner's peer id (arbiter: "HOST" for ours)
+    mine = {},            -- id -> true: we run it (unassigned NPCs are the lobby owner's)
     stats = { sent = 0, recv = 0, puppets = 0, warps = 0, posed = 0 } }
 ext.npc = npc
 
@@ -2914,6 +2935,7 @@ local function send_npcs(t_now)
     local cut = in_cutscene() and NF_CUT or 0
     for id, e in pairs(npc.index) do
         local ok_sp, is_sp = pcall(e.ctx.call, e.ctx, "get_IsSpawn")
+        if not npc.runs(id) then ok_sp = false end
         local ok_g, go = pcall(e.ctx.call, e.ctx, "get_GameObject")
         if ok_sp and is_sp and ok_g and go then
             local ok_t, pos, rot = pcall(function()
@@ -2974,9 +2996,9 @@ local function read_npc(data)
 end
 
 npc.recv = function(from, data, t_now)
-    if foes.arbiter or not foes.chapter_peers[from] then return end
+    if not foes.chapter_peers[from] then return end
     local ok, s = pcall(read_npc, data)
-    if not ok or s.chapter ~= me.chapter then return end
+    if not ok or s.chapter ~= me.chapter or npc.runs(s.id) then return end
     local st = npc.states[s.id]
     if st == nil then
         st = { snaps = {}, last = 0 }
@@ -2988,6 +3010,75 @@ npc.recv = function(from, data, t_now)
     if #snaps > 0 and s.t <= snaps[#snaps].t then return end
     snaps[#snaps + 1] = s
     while #snaps > 8 do table.remove(snaps, 1) end
+end
+
+-- do we run this NPC? the lobby owner runs those nobody else was given
+npc.runs = function(id)
+    if npc.owner_chapter ~= me.chapter then
+        npc.owner, npc.mine, npc.owner_chapter = {}, {}, me.chapter
+    end
+    if foes.arbiter then
+        local o = npc.owner[id]
+        return o == nil or o == "HOST" or foes.chapter_peers[o] == nil
+    end
+    return npc.mine[id] == true
+end
+
+-- lobby owner: each NPC to the nearest player, sent to everyone in the chapter
+local function npc_arbitrate(t_now)
+    if t_now < npc.next_arbitrate then return end
+    npc.next_arbitrate = t_now + 0.5
+    if in_cutscene() then return end
+    local ok_my, my = pcall(function() return me.go:call("get_Transform"):call("get_Position") end)
+    if not ok_my or my == nil then return end
+    local me_down = me.down == true or me.dead == true
+    local st_net = session.status
+    local my_id = st_net and st_net.me or ""
+    local list = {}
+    for id, e in pairs(npc.index) do
+        local ok_g, go = pcall(e.ctx.call, e.ctx, "get_GameObject")
+        local ok_p, pos = pcall(function() return go:call("get_Transform"):call("get_Position") end)
+        local ok_sp, sp = pcall(e.ctx.call, e.ctx, "get_IsSpawn")
+        if ok_g and go and ok_p and pos and ok_sp and sp then
+            local pup = npc.puppets[id]
+            if pup and pup.pos then pos = pup.pos end
+            local cur = npc.owner[id] or "HOST"
+            if cur ~= "HOST" and foes.chapter_peers[cur] == nil then cur = "HOST" end
+            local dist = {}
+            dist.HOST = (not me_down) and (pos - my):length() or 1e9
+            for pid, p in pairs(foes.chapter_peers) do
+                local s = #p.snaps > 0 and p.snaps[#p.snaps]
+                local down = ((p.flags or 0) & (FLAG_DOWN | 1024)) ~= 0
+                dist[pid] = (s and not down) and (pos - s.pos):length() or 1e9
+            end
+            local best, best_d = cur, dist[cur] or 1e9
+            for who, d in pairs(dist) do
+                if d + 3.0 < best_d then best, best_d = who, d end
+            end
+            if best ~= cur then npc.stats.handovers = (npc.stats.handovers or 0) + 1 end
+            npc.owner[id] = best
+            list[#list + 1] = string.pack("<s1s1", id, best == "HOST" and my_id or best)
+        end
+    end
+    if #list == 0 then return end
+    local msg = string.pack("<Bs1B", MSG.NPC_OWNERS, me.chapter, #list) .. table.concat(list)
+    for pid in pairs(foes.chapter_peers) do net.send(msg, false, CH_ENEMY, pid) end
+end
+
+-- a guest: who runs which NPC
+npc.recv_owners = function(from, data)
+    local st_net = session.status
+    if foes.arbiter or st_net == nil or from ~= st_net.owner then return end
+    local _, chapter, n, pos = string.unpack("<Bs1B", data)
+    if chapter ~= me.chapter then return end
+    npc.runs("") -- resets on a new chapter
+    for _ = 1, n do
+        local id, who
+        id, who, pos = string.unpack("<s1s1", data, pos)
+        local was = npc.mine[id] == true
+        npc.mine[id] = who == st_net.me
+        if npc.mine[id] and not was then npc.stats.handovers = (npc.stats.handovers or 0) + 1 end
+    end
 end
 
 -- true for a GameObject that is one of our puppets (ext.npc_doors_late leaves those alone)
@@ -3011,7 +3102,7 @@ end
 
 -- before animation: puppets on / off, warped to the host's place
 npc.tick = function(t_now)
-    if not sharing() or foes.arbiter or me.go == nil then
+    if not sharing() or me.go == nil then
         if next(npc.puppets) ~= nil then npc.release_all(me.go ~= nil) end
         if not sharing() then npc.states = {} end
         return
@@ -3033,6 +3124,8 @@ npc.tick = function(t_now)
             pup = nil
         end
         local ok_sp, spawned = pcall(e.ctx.call, e.ctx, "get_IsSpawn")
+        -- ours now: our AI takes over from where the last owner had it
+        if npc.runs(id) then npc.states[id], st = nil, nil end
         local live = st ~= nil and #st.snaps > 0 and t_now - st.last < 2.0 and st.chapter == me.chapter
             and ok_sp and spawned and not cut and st.flags & NF_CUT == 0
         if live and pup == nil then
@@ -3047,8 +3140,8 @@ npc.tick = function(t_now)
             local pos = a.pos + (b.pos - a.pos) * f
             pup.snap = (f >= 0.5) and b or a
             npc.nav[pup.go_addr] = true
-            pup.pos = pos
-            if cm and pcall(cm.call, cm, WARP_SIG, e.ctx:call("get_ID"), nullable_vec3(pos), nullable_quat(a.rot:slerp(b.rot, f))) then
+            pup.pos, pup.rot = pos, a.rot:slerp(b.rot, f)
+            if cm and pcall(cm.call, cm, WARP_SIG, e.ctx:call("get_ID"), nullable_vec3(pos), nullable_quat(pup.rot)) then
                 npc.stats.warps = npc.stats.warps + 1
             end
         end
@@ -3065,11 +3158,21 @@ end
 -- after animation: the host sends; a guest poses its puppets from the host's skeleton
 npc.late = function(t_now)
     if not sharing() or me.go == nil then return end
-    if foes.arbiter then
-        refresh(t_now)
-        return send_npcs(t_now)
-    end
+    refresh(t_now)
+    if foes.arbiter then npc_arbitrate(t_now) end
+    send_npcs(t_now)
     for _, pup in pairs(npc.puppets) do
+        -- held at the host's place after animation too: an event motion of our own game plays with its
+        -- root in the world and puts the NPC back where our story left it each frame, past the warp
+        -- (FF_01, stand: the guest's cp_E700 stayed up the stairs in its motion 1100 while the host's
+        -- stood by the players in 1300)
+        if pup.pos then
+            pcall(function()
+                local tr = pup.go:call("get_Transform")
+                tr:call("set_Position", pup.pos)
+                if pup.rot then tr:call("set_Rotation", pup.rot) end
+            end)
+        end
         local s = pup.snap
         if s and s.j then
             local jt = joints_of(pup.go, pup.kind)
@@ -4116,6 +4219,7 @@ local T_MEDIATOR = "app.TimelineEventMediator"
 
 story = {
     expect = {},          -- flow hash -> value we asked for (its echo isn't sent back)
+    own_at = {}, own_val = {}, -- flow hash -> when our own game last stepped it, and to what
     out = {},
     wait = {},            -- the partner's steps that came while our game was still setting up
     full_done_for = nil,
@@ -4167,6 +4271,7 @@ sdk.hook(M_SET_PROGRESS, function(args)
         story.expect[hash] = nil
         return
     end
+    story.own_at[hash], story.own_val[hash] = now(), value
     if #story.out < 128 then
         story.out[#story.out + 1] = string.pack("<Bs1I4i4", MSG_STORY, me.chapter, hash, value)
     end
@@ -4186,6 +4291,18 @@ local function apply_story(data, from)
     local from_owner = st_net and from ~= nil and from == st_net.owner
     if (kind == MSG.STORY_FWD or not from_owner) and ok and type(cur) == "number" and cur > value then
         story.stats.back = (story.stats.back or 0) + 1
+        return
+    end
+    -- Two games stepping the same flow at once cross: the host's own step back reaches the guest just
+    -- after the guest's game stepped it on, and each takes the other's (prologue, stand: the guest walked
+    -- into the hotel lobby, 700 -> 750; the host's game, far behind, warped its player there and went
+    -- 700 -> 400; the guest went back to 400 and the host on to 750, and the story never moved again:
+    -- the photos on the bed did nothing, 760 where a game alone is at 1100). A step back from the owner
+    -- within 10 s of our own step on that flow is that crossing: kept ours, which the owner takes.
+    if from_owner and ok and type(cur) == "number" and cur > value and story.own_val[hash] == cur
+        and now() - (story.own_at[hash] or -100) < 10 then
+        story.stats.crossed = (story.stats.crossed or 0) + 1
+        say("story: kept your step %d on a flow (the host's %d crossed it)", cur, value)
         return
     end
     story.expect[hash] = value
@@ -4996,15 +5113,31 @@ end, nil)
 local M_PLAY = sdk.find_type_definition(T_MEDIATOR):get_method("play(app.TimelineEventDefine.ID, System.Int32, System.String, System.Boolean, "
     .. "app.cs1cnm.EventHandler`2<System.Object,app.TimelineEventMediatorRequestArgs>, app.cs1cnm.EventHandler`2<System.Object,app.TimelineEventMediatorRequestArgs>)")
 cut.played = {} -- event id -> when it started here
+-- With three players each game's own story started the same scene later than the copy it had played
+-- (more than 10 s for a long one), sent it again, and the others played it again: in the prologue's
+-- flashback every scene played several times for everyone, and after it all three stood frozen
+-- (v0.17.0 tester, 3 players, FF_01 -> Chap1_01). A scene played here in the last 10 minutes (ours or a
+-- copy) isn't played again from a partner's word; our story starting one we've had as a copy is skipped
+-- at once (the game's own skip: the story gets its end) and not sent.
+cut.REPLAY_WINDOW = 600
+cut.dup_skip = nil -- { id, till }: our own start of a scene we've had as a copy
 if M_PLAY then
     sdk.hook(M_PLAY, function(args)
         local id = int32(sdk.to_int64(args[3]))
-        cut.played[id] = now()
+        local t = now()
+        local copied = cut.copied and cut.copied[id]
+        cut.played[id] = t
         if cut.mirroring or not world_shared() then return end
+        if copied and t - copied < cut.REPLAY_WINDOW then
+            cut.dup_skip = { id = id, till = t + 10 }
+            return
+        end
+        cut.sent_at = cut.sent_at or {}
+        if cut.sent_at[id] and t - cut.sent_at[id] < cut.REPLAY_WINDOW then return end -- a retry: the partners have it
         local ok, label = pcall(function() return sdk.to_managed_object(args[5]):call("ToString") end)
         if ok and type(label) == "string" and label:find("CutScene") and #label < 200 then
             send_ctrl(string.pack("<Bs1i4i4s2B", MSG.CUT_PLAY, me.chapter, id, int32(sdk.to_int64(args[4])), label, sdk.to_int64(args[6]) & 1))
-            cut.stats.sent = cut.stats.sent + 1
+            cut.stats.sent, cut.sent_at[id] = cut.stats.sent + 1, t
         end
     end, nil)
 end
@@ -5029,13 +5162,32 @@ ext.cut_gui = function()
         cut.mirror = nil
         local m = mediator()
         local mine = cut.played[mr.id]
-        if m and me.go and t - mr.at < 12 and not (mine and mine >= mr.sent - 10) and current_event(m) ~= mr.id then
+        if m and me.go and t - mr.at < 12 and not (mine and t - mine < cut.REPLAY_WINDOW) and current_event(m) ~= mr.id
+            and not m:call("get_IsPlayingCutScene") then
             cut.mirroring = true
             local ok = pcall(M_PLAY.call, M_PLAY, m, mr.id, mr.n, mr.label, mr.b, nil, nil)
             cut.mirroring = false
             if ok then
+                cut.copied = cut.copied or {}
+                cut.copied[mr.id] = t
                 cut.stats.mirrored = (cut.stats.mirrored or 0) + 1
                 say("playing the cutscene your partner sees")
+            end
+        end
+    end
+    local dup = cut.dup_skip
+    if dup then
+        local m = mediator()
+        if t > dup.till then
+            cut.dup_skip = nil
+        elseif m and m:call("get_IsPlayingCutScene") and m:call("get_IsSkippable") and current_event(m) == dup.id then
+            cut.dup_skip, cut.replaying = nil, true
+            local ok, done = pcall(m.call, m, "skip(System.Object)", m)
+            cut.replaying = false
+            if ok and done then
+                cut.stats.dup_skipped, cut.fade_check = (cut.stats.dup_skipped or 0) + 1, t + 8
+                if ext.fade_arm then ext.fade_arm() end
+                say("skipped a cutscene you've already seen with your partner")
             end
         end
     end
@@ -6405,6 +6557,14 @@ end
 -- make our hands hold exactly that (inside the game's GUI update)
 local function apply_kit(kit)
     if ext.lift_item_bans then pcall(ext.lift_item_bans) end
+    fresh.key_base = nil
+    fresh.kit_ids = fresh.kit_ids or {}
+    for _, u in pairs(kit) do
+        for _, e in ipairs(type(u) == "table" and u.panels or {}) do
+            local name = e:match("^[^|]*")
+            if name then fresh.kit_ids[name] = true end
+        end
+    end
     local invs = hand_inventories()
     local n = 0
     for user, u in pairs(kit) do
@@ -6439,7 +6599,92 @@ local function apply_kit(kit)
         end
     end
     pcall(ext.sync_weapons)
+    -- the key items we hold now are the count to keep (a grant right after this is a second copy)
+    if fresh.key_panels then
+        local ok, cur = pcall(fresh.key_panels)
+        if ok then
+            local base = {}
+            for name, list in pairs(cur) do base[name] = #list end
+            fresh.key_base = base
+        end
+    end
     return n
+end
+
+-- A key item the game gives a second time: our things came back from the last co-op session (which
+-- held, say, Grace's photo), and the host's story then got to where the game hands that item out
+-- again. The guest got one more copy each time (5 photos in the hands after 5 new starts with the
+-- same host on the stand, a full inventory). Key items that came with our things and now show up
+-- once more, not picked up from the floor (world.picked_t) nor out of the item box (box.used_t), are
+-- taken out again. Key items the kit didn't hold, or one we picked up, are ours to keep.
+fresh.key_cats = {}
+
+local function is_key_item(id)
+    local name = id and id:get_field("_Name")
+    if not name then return false, nil end
+    local cat = fresh.key_cats[name]
+    if cat == nil then
+        local m = sdk.get_managed_singleton("app.ItemManager")
+        local catalog = m and m:get_field("_ItemCatalog")
+        -- (Grace's photo is category Other, sorted with the key items: either counts)
+        local ok, c = pcall(function()
+            local d = catalog:call("getValue(app.ItemID, app.ItemDetailData)", id, nil)
+            local c1 = d:get_field("_ItemCategory"):call("ToString")
+            local c2 = d:get_field("_ItemSortCategory"):call("ToString")
+            return (c1 == "KeyItem" or c2 == "KeyItem") and "KeyItem" or c1
+        end)
+        cat = ok and c or false
+        fresh.key_cats[name] = cat
+    end
+    return cat == "KeyItem", name
+end
+
+-- key item name -> { {inv, key}, ... } in our hands
+local function key_panels()
+    local out = {}
+    for _, inv in pairs(hand_inventories()) do
+        for _, st in ipairs(elements(inv:call("getPanelStates")) or {}) do
+            local key_item, name = is_key_item(st:call("get_ItemID"))
+            if key_item then
+                out[name] = out[name] or {}
+                table.insert(out[name], { inv = inv, key = st:call("get_Key") })
+            end
+        end
+    end
+    return out
+end
+
+fresh.key_panels = key_panels
+
+-- (inside the game's GUI update)
+fresh.dedupe_keys = function()
+    if not fresh.active or fresh.kit_ids == nil or me.go == nil then return end
+    local cur = key_panels()
+    local base = fresh.key_base
+    if base == nil then
+        base = {}
+        for name, list in pairs(cur) do base[name] = #list end
+        fresh.key_base = base
+        return
+    end
+    local t = now()
+    local quiet = t - (world.picked_t or -100) > 5 and t - (box.used_t or -100) > 10
+    for name, list in pairs(cur) do
+        local had = base[name] or 0
+        if #list > had and had >= 1 and quiet and fresh.kit_ids[name] then
+            local n = 0
+            for i = #list, had + 1, -1 do
+                if box.remove_panel(list[i].inv, list[i].key) then n = n + 1 end
+            end
+            fresh.keys_removed = (fresh.keys_removed or 0) + n
+            say("the story gave you %s again (you had it from the last co-op session): took the extra copy out (%d)", name, n)
+        else
+            base[name] = #list
+        end
+    end
+    for name in pairs(base) do
+        if cur[name] == nil then base[name] = 0 end
+    end
 end
 
 local function kit_file(host)
@@ -6493,6 +6738,7 @@ end
 
 local function end_playthrough(why)
     if not fresh.active then return end
+    fresh.kit_ids, fresh.key_base = nil, nil
     fresh.active, fresh.phase, fresh.expect_chapter, fresh.fill_user = false, nil, nil, nil
     say("co-op playthrough over (%s): your game saves as usual again", why)
 end
@@ -7051,6 +7297,10 @@ ext.fresh_late = function(t_now)
                     end
                 end)
             end
+        end
+        if t_now >= (fresh.key_next or 0) and ext.settled() then
+            fresh.key_next = t_now + 2
+            ext.later(function() pcall(fresh.dedupe_keys) end)
         end
         if t_now - fresh.saved_t > 120 then pcall(store_kit) end
     end
@@ -7620,6 +7870,64 @@ fix.auto_late = function(t_now)
         local n, opened = free_all(holds_only)
         say("freed %d door(s) a scene had held in this save (%d unlocked again as this playthrough had opened them)", n, opened)
     end)
+end
+end)()
+
+-------------------------------------------------------------------------------------------------
+-- a lock's item left in the air
+-------------------------------------------------------------------------------------------------
+-- A lock opened with an item from the inventory (app.GmUseKeyItemV3: the wire on the Wrenwood
+-- hotel's door, cut with the wire cutters) shows the item (its staging's _ItemObj, the cutters
+-- sm90_096_00 on Gm02_026) while the player uses it; the end of that player's action hides it. When the
+-- partner opened it, the lock's state and motion came here and showed the item, and no action of ours
+-- ended to hide it: the cutters hung there for good in the host's and the other guest's game (v0.17.0
+-- tester, 3 players, prologue). An item shown for 4 s by a lock nobody here uses is hidden, unless that
+-- staging keeps it on purpose (_IsKeepItemDraw).
+;(function()
+local T_USE_KEY = sdk.typeof("app.GmUseKeyItemV3")
+local props = { list = nil, list_t = -100, next_t = 0, shown = {}, hidden = 0 }
+ext.lock_props = props
+
+local function rebuild(t_now)
+    props.list, props.list_t, props.shown = {}, t_now, {}
+    for _, gc in ipairs(gim.contexts_of(t_now) or {}) do
+        local go = gc:get_field("<BodyGameObject>k__BackingField")
+        local c = go and go:call("getComponent(System.Type)", T_USE_KEY)
+        local params = c and c:get_field("_StagingParams")
+        for i = 0, (params and params:call("get_Length") or 0) - 1 do
+            local sp = params:call("GetValue(System.Int32)", i)
+            local item = sp and sp:get_field("_ItemObj")
+            if item and not sp:get_field("_IsKeepItemDraw") then
+                props.list[#props.list + 1] = { use = c, item = item, key = item:get_address() }
+            end
+        end
+    end
+end
+
+props.late = function(t_now)
+    if me.go == nil or not world_shared() then props.list = nil return end
+    if t_now < props.next_t then return end
+    props.next_t = t_now + 1
+    if props.list == nil or t_now - props.list_t > 5 then rebuild(t_now) end
+    for _, e in ipairs(props.list) do
+        local ok, drawn = pcall(e.item.call, e.item, "get_DrawSelf")
+        -- used here: the lock has our player (occupied) or a staging running
+        local okb, busy = pcall(function()
+            return e.use:get_field("_OccupyHandle") ~= nil or e.use:get_field("_CurrStagingParam") ~= nil
+        end)
+        if ok and drawn and okb and not busy then
+            props.shown[e.key] = props.shown[e.key] or t_now
+            if t_now - props.shown[e.key] >= 4 then
+                props.shown[e.key] = nil
+                local item = e.item
+                ext.later(function() pcall(item.call, item, "set_DrawSelf", false) end)
+                props.hidden = props.hidden + 1
+                say("hid an item a lock your partner opened had left in the air")
+            end
+        else
+            props.shown[e.key] = nil
+        end
+    end
 end
 end)()
 
@@ -8498,6 +8806,10 @@ re.on_application_entry("LateUpdateBehavior", function()
     if ext.doors_fix and ext.doors_fix.auto_late then
         ok, err = pcall(ext.doors_fix.auto_late, t_now)
         if not ok then say("doors error: %s", tostring(err)) end
+    end
+    if ext.lock_props then
+        ok, err = pcall(ext.lock_props.late, t_now)
+        if not ok then say("lock item error: %s", tostring(err)) end
     end
     if ext.lobby_late then pcall(ext.lobby_late) end
 end)

@@ -1201,6 +1201,99 @@ From the logs of two real sessions (2026-10-18 v0.11.0 and 2026-10-20 v0.12.6; t
   - With `Calm` gone the change still hung there: a second cause, not found. As a way out, a guest whose weapon
     stays stuck for 15 s after a fresh start goes back to the menu once and joins again through the host's world.
     Not tested on the stand: the fresh start didn't come up again.
+## v0.17.1 (2026-12-11) — Story steps that crossed, NPCs follow the nearest player, one enemy health, 3-player cutscenes, key item copies (`PROTO 22`, net `0.4.0`)
+
+- **Cutscenes played several times with three players (v0.17.0 tester, prologue flashback FF_01):**
+  - A game played a partner's story cutscene (`CUT_PLAY`) unless it had played it itself in the 10 s before
+    the message. Each game's own story then started the same scene later (a long one: more than 10 s), sent it
+    again, and the others played it again. After the flashback all three stood frozen: the level flow's
+    interact lock came back every 8 s after the watchdog let it go (the host's log, 23:42-23:46), right after
+    a partner's scene had played and been skipped there.
+  - Now a scene played here in the last 10 minutes (ours or a copy) isn't played from a partner's word, and
+    no copy starts while another scene plays.
+  - Our own story starting a scene we've had as a copy is skipped at once with the game's own skip (the story
+    gets its end) and not sent. Only a scene we sent ourselves counts as sent: one the host played before the
+    lobby opened still goes out.
+  - Stand (Chap1_01, 2 players): the host played 111000 and the guest copied it. The guest's own start of it
+    was skipped ("skipped a cutscene you've already seen with your partner") and not sent, and the host
+    didn't play it again.
+  - The freeze itself wasn't reproduced.
+- **The wire cutters hung in the air after a partner cut the wire (v0.17.0 tester, prologue):**
+  - The wire on the hotel door is a lock opened with an inventory item (`Gm02_026`, `app.GmUseKeyItemV3`).
+    Its staging shows the item (`_ItemObj`: the cutters `sm90_096_00`, with their own motion; on the key door
+    `Gm02_044` the key `sm90_103_00`), and the end of the using player's action hides it. When a partner used
+    it, the lock's state and motion came here, showed the item, and nothing here ended to hide it.
+  - Now an item shown for 4 s by a lock that our player isn't holding (`_OccupyHandle`, `_CurrStagingParam`)
+    is hidden. Staging that keeps the item on purpose (`_IsKeepItemDraw`) is left alone.
+  - Reaching it on the stand: the new game's main flow `Chap1_01_Main` (murmur3 UTF-16, seed -1: 2074505493)
+    set step by step with `requestChangeProgressiveNumber`, skipping cutscenes. 300 takes the player to the
+    alley and 700 into the hotel lobby; warps then work in short hops (upstairs after 1000). Pushed too far,
+    the host died.
+  - Stand (2 players, hotel): both games listed the two lock items. On the guest, both shown were hidden
+    after about 4 s. On the host, the key shown while its lock menu was open (lock occupied) stayed up past
+    7 s, and was hidden once the menu closed.
+  - A real cut wasn't done. The cutters are `it60_00_076` and can be given with `addPanel`. With the story
+    pushed forward step by step, the hotel isn't in a state where the wire can be cut: upstairs is only half
+    loaded, the host can't get up there, the lock's menu doesn't open, and standing on the landing
+    (-60.1,4.5,84.4) brings a game over (`OccurrenceInfo_OnDecideGameOver`, with HP full and invincible).
+    "Continue" then loads the latest save, which is the player's own save, since the stand blocks saves.
+- **A key item given twice to the guest (found on the stand):**
+  - The guest's hands held 5 copies of Grace's photo (`it60_00_083`), one more for each new co-op start
+    with the same host, until the inventory was full.
+  - The cause: a guest's things are kept per host (`re9coop_coop_<host>.json`) and put back on joining
+    ("your things from the last co-op session are back"). Then the host's story reaches the point where
+    the game hands that item out, and gives it again. The next save of the things keeps the extra copy.
+    Any rejoin, game over or "Restart" that goes back to before such a grant does the same.
+  - Now the key items in the hands right after the things are put back are the count to keep. A key item
+    from those things that shows up once more is taken out again (checked every 2 s), unless a pickup from
+    the floor (`notifyPickupped`, 5 s) or the item box (10 s) just happened. Key items the things didn't
+    hold are left alone.
+  - "Key item": `_ItemCategory` or `_ItemSortCategory` is KeyItem (the photo is category Other, sorted
+    as a key item).
+  - Stand (kit with one photo, new game, story stepped to 500): before, the guest ended with 2 photos.
+    Now: "the story gave you it60_00_083 again ...: took the extra copy out (1)", one photo left. The wire
+    cutters given afterwards (not in the kit) stayed.
+  - Copies already saved in a guest's things (before this fix) stay.
+- **Prologue: the photos on the bed did nothing (no flashback) when the guest made the discoveries.** Two games
+  that step the same story flow at the same moment crossed: the guest walked into the hotel lobby (main flow
+  2074505493, 700 -> 750) while the host's game, its player far behind and warped there, stepped 700 -> 400. Each game
+  took the other's step (the guest back to 400, the host on to 750), and from then on the guest's next steps were
+  undone the same way. The photos' investigation (`Gm11_003`, CRPoint1) only sets its gimmick to progress 1; the story
+  never reached the step that reacts to it (stuck at 760, a game alone is at 1100 there).
+  - Fix (`apply_story`): a step back from the host on a flow our own game stepped less than 10 s ago, to the value we
+    still hold, is that crossing: the guest keeps its step ("story: kept your step ..."), which reaches the host and
+    moves it on. Older or other steps back from the host are still taken (checkpoint loads, the game's own rewinds).
+  - Stand, with a flow log on both games: before, 760 for good and the photos silent. After, the crossing happened 6
+    times on the way, both games reached 1200 and the flashback played; all 637 flows equal.
+- **Flashback (FF_01): the guest's NPC stood somewhere else.** The guest's copy of cp_E700 played its own event
+  motion (1100, root in the world) and was put back up the stairs every frame, past the warp to the host's place
+  (the host's copy stood by the players in 1300). Turning off the guest's SequenceTrackUpdater, Cp_E700Updater,
+  AdjustTerrain, MotionFsm2 or the TimelineEventActorNpc changed nothing; with `via.motion.Motion` off it stood at
+  the host's place. Fix (`npc.late`): after animation a puppet is set again to the host's place and facing.
+  Stand: the guest's NPC stands where the host's does.
+  - Not a bug, but worth knowing: the NPC follows and waits for the host's player only. When the host went back
+    down the stairs, flow 2650085793 went 400 -> 300 (the game's own) and the NPC came back down to wait; it led on
+    once the host walked ahead.
+  - After the flashback (story 1800), no freeze and no repeated cutscenes. The enemy that comes next killed both
+    players; the game-over Continue went back to the stand's last save (blocked saves), the guest followed.
+- **NPCs follow any player, not only the host's (`PROTO 22`, `MSG.NPC_OWNERS = 48`).** An NPC is run like an enemy
+  by the player nearest to it: the lobby owner decides twice a second (3 m of hysteresis, a downed player never
+  gets it, no change during a cutscene) and sends the list to everyone in the chapter. The owner's game runs its AI
+  and sends it 15 times a second; every other game shows a puppet (pinned after animation, see above). The NPC
+  leads, waits for and reacts to its owner, so a guest who walks ahead takes it along.
+  - Stand (Chap3_10, the player's save, nurse cp_E600): host 9 m away, guest put next to her -> the guest's game
+    took her within 0.5 s and she led the guest to the doors (18.4 -> 29.6); host's copy followed (same place).
+    Host put next to her, guest away -> back to the host, she went on leading. No errors in either log.
+- **One health for every enemy:** a copy now follows its owner's health all the time (down only, every 0.25 s; the
+  death still comes over as before). It used to keep full health until the enemy changed hands. Stand (Chap3_10,
+  cp_B000, 580): 200 damage on the host's (owner's) -> the guest's copy 380; 100 on the guest's copy -> sent to
+  the host, both 280.
+- **Chapter sweep after these changes (`tools/stand_sweep.py`, the two stand games, host jumps, guest follows):**
+  0 story flows differ in every chapter both games reached (Chap1_01, 1_10, 3_01, 3_02, 3_03, 3_0304, 3_05, 3_06,
+  3_10, 3_20, 3_40, 4_10, 4_1020, 4_30, 4_40, 4_4050, 5_02, 5_10), 0 items, 0 enemies, no mod errors; 1-3 gimmicks
+  (objects present on one side only, one `_ControlIndex`). Not reached by test jumps, as before: Chap1_00, 3_04 (both
+  players died on landing), 3_324 (the sweep looks for the folder name; both were there and caught up), 4_00, 4_20,
+  4_50, 5_03-05 (hang even with one game), ff_01, ff_02. The prologue and FF_01 were played by hand this session.
 - **Direct connection (no Steam): `re9coop_net` 0.4.0, `direct.cpp`:** UDP to the host's address (default port
   27450). JOIN/WELCOME/REFUSE, roster every second, PING/PONG, DATA with per-link reliable sequence numbers, ACKs
   (in-order up to + early ones), resends (150 ms + 2x ping, window 384), messages split into 1150-byte pieces sent as

@@ -1,4 +1,4 @@
-# RE9 Co-op (Online) — v0.17.0
+# RE9 Co-op (Online) — v0.17.1
 
 Online co-op mod (up to **4 players**) for **Resident Evil Requiem** (Steam) using Steam lobbies and Steam's peer-to-peer relay (`ISteamNetworkingMessages`). No port forwarding or VPN required.
 Also playable **without Steam's lobbies** over a LAN or a virtual LAN such as **Radmin VPN** (direct connection by IP).
@@ -14,14 +14,14 @@ Inspired by *RE2 Co-op: HUNK* (Nexus Mods #2938); written completely from scratc
 
 - **Resident Evil Requiem** (Steam version, PC)
 - **Steam** running with Steam Overlay enabled (for Steam invites); not needed for a direct connection (LAN / Radmin VPN)
-- Both players must use the **exact same mod version** (`v0.17.0`)
+- Both players must use the **exact same mod version** (`v0.17.1`)
 - Everything else needed (`dinput8.dll` REFramework nightly `01432`, Lua mod script, and `re9coop_net.dll`) is included in the release ZIP.
 
 ---
 
 ## Installation (All Players)
 
-1. Download **`RE9_Coop_Online_v0.17.0.zip`** from the [GitHub Releases page](https://github.com/haisuts/re9-coop-online/releases/latest).
+1. Download **`RE9_Coop_Online_v0.17.1.zip`** from the [GitHub Releases page](https://github.com/haisuts/re9-coop-online/releases/latest).
 2. Open your **Resident Evil Requiem** installation folder (the folder containing `re9.exe`, typically `...\steamapps\common\RESIDENT EVIL requiem BIOHAZARD requiem`).
 3. Extract the ZIP directly into that folder and allow folders/files to merge:
    - `dinput8.dll` — REFramework nightly build `01432` (commit `d052e8f`), unmodified. Replaces an older `dinput8.dll` if you already have REFramework installed.
@@ -98,7 +98,7 @@ Up to 4 players. All traffic goes through the host's PC, so only the host needs 
 
 ## Troubleshooting
 
-- **`not a RE9 co-op lobby` / `host runs another mod version`**: Both players must be on the exact same mod version (`v0.17.0`).
+- **`not a RE9 co-op lobby` / `host runs another mod version`**: Both players must be on the exact same mod version (`v0.17.1`).
 - **Friend doesn't see the session**: Enable **`Anyone with the ID can join`** on the host and connect via **`Copy lobby ID`** → **`Join by ID`**.
 - **Steam invites don't open / fail**: Make sure the Steam Overlay is enabled in Steam settings for Resident Evil Requiem.
 - **Port forwarding**: Not required; traffic goes over Steam's `ISteamNetworkingMessages` relay / direct P2P.
@@ -131,6 +131,7 @@ Delete the following files from your Resident Evil Requiem folder:
 
 ## Changelog Highlights
 
+- **v0.17.1 (`PROTO 22`, `net 0.4.0`)**: With three players, cutscenes no longer replay for everyone: a scene already seen together isn't played again from a partner, and the game's own repeat is skipped. An item a lock showed while your partner used it (the wire cutters on the hotel door) no longer stays hanging in the air. A guest no longer gets a second copy of a key item (Grace's photo) each time they rejoin and the story hands it out again. The prologue's photos on the bed start the flashback again when the guest made the discoveries (the two games' story steps crossed and undid each other), and the NPC in the flashback stands where the host's does on the guest's screen. **NPC companions now follow whichever player is nearest** (they used to wait for the host only), and **every enemy has one health for all players** (your hits and your partner's take from the same bar).
 - **v0.17.0 (`PROTO 21`, `net 0.4.0`)**: **NPC companions are shared** (the host's game runs them, e.g. the Chap3_10 nurse; guests see the host's, walking through the same doors); **Direct connection without Steam** (LAN / Radmin VPN / Hamachi / ZeroTier / forwarded UDP port, up to 4 players, reliable in-order delivery with resends, host relays between guests); fixed a guest crash minutes after loading the host's world (strings written into the game's restored objects were freed by Lua: `String.Equals` in `LockOnTargetDriver`); removed the on-screen `[Missing file] ...ch0200_XX_YYY.pfb` warnings (part prefab probing); fixed the `clearOccupyTarget` `NullReferenceException` in the stuck-input recovery. Leon's weapons that showed in the inventory but couldn't be equipped are made again; the sync check now repairs what differs (the host sends the guest the story steps and gimmick states it missed); input locks are watched the whole session (and **Unstick my controls** in the menu); the partner's kills wait until a cutscene here is over (a host crash after a skip); doors a scene held in old saves (Chap3_10 nurse) are freed by themselves on every load. The partner's weapon on their character shows on the right joint again (it went to the hand with the hip's offset: invisible or at an odd angle). Its slide, trigger and magazine now move when the partner shoots and reloads. The copy's weapon no longer goes missing or sinks into the palm. A guest that couldn't load the host's world (the menu ignored Continue) no longer gets stuck without a weapon: Continue is retried, and a stuck guest joins again once.
 - **v0.16.1 (`PROTO 20`)**: Fixed guests on `fresh_join` / New Game spawning into a previous chapter (`Chap3_10`/`Chap3_01`) or retaining stale `me.chapter` across `requestReset`/`onNewGame`, prevented premature `skip_cutscene` + `story.follow` chapter jumps mid-setup, added stuck fade & input/occupy lock recovery (`fade_watch` + `unlock_stuck_player`), prevented stale later-chapter co-op inventory snapshots (`re9coop_coop_<host>.json`, e.g. Hotel `Chap3_01`) from restoring into New Game / earlier chapters (`load_kit` chapter guard), and added automatic `PLAY_KIT` fallback for guests entering Leon's chapters (`User01`) with an empty inventory.
 - **v0.16.0 (`PROTO 20`)**: Expanded online co-op & Main Menu 3D Lobby to **up to 4 players** (`MAX_PLAYERS = 4`, multi-peer enemy ownership arbitration, per-peer initial sync, and multi-partner `"Give a hand"` revive); fixed `TitleDioramaControllerV2` DepthOfField/MotionBlur lobby blurring and `UI1010` button lock after clicks; fixed Grace lobby T-pose (`IDLE_PRESETS.cp_A100`); fixed `Chap3_10` Leon Chainsaw (`Gm99_086`) vanishing on grenade/pickup; fixed Marie (`cp_C100`) & Stalker (`cp_B800`) puppet animations and pop-ins; fixed door angle streaming, `GmDoubleDoorV3` sync, **`Free stuck doors`** for double/event doors (`Gm08_022`/`Gm08_023`), and NPC auto-opening of unlocked doors (`ext.npc_doors_late`); fixed `Chap3_01` Grace->Leon inventory wipe & `InvalidOperationException` guards.
