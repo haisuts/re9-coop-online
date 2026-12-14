@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.1"
+local VERSION = "0.17.2"
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -399,7 +399,7 @@ local MSG_STORY = 21
 local MSG = { BOX = 22, SAVE = 23, GIMMICK_TRIGGER = 24, REVIVE = 25, RESCUE = 26, RECIPES = 27,
     CUTSCENE = 28, LOADED = 29, STORY_FWD = 30, DROP = 31, DROP_TAKEN = 32, PLAY_REQ = 33, PLAY = 34, KIT = 35, WORLD = 36, CHECK_REQ = 37, CHECK = 38,
     BODY_SOUND = 39, DOOR_ANGLE = 41, GIM_JOINT = 42, SCENE = 43, CUT_PLAY = 44, ENEMIES_DEAD = 45, LOBBY = 46,
-    NPC = 47, NPC_OWNERS = 48 }
+    NPC = 47, NPC_OWNERS = 48, KEY_GIVE = 49 }
 local FLAG_CUTSCENE = 64
 local FLAG_DOWN, FLAG_GRABBED = 128, 256
 -- 512 (written as a number where used: the main chunk is at its 200 locals): off the ground, falling or
@@ -1221,6 +1221,8 @@ local function on_ctrl(from, data)
         local _, chapter, scene, pos = string.unpack("<Bs1s1", data)
         p.scene, p.scene_chapter, p.scene_t = scene, chapter, now()
         p.light_bits = #data >= pos and string.unpack("<B", data, pos) or nil
+    elseif kind == MSG.KEY_GIVE and ext.keys_ctrl then
+        ext.keys_ctrl(from, data)
     elseif kind == MSG.LOBBY and ext.lobby_ctrl then
         ext.lobby_ctrl(from, kind, data)
     end
@@ -4967,6 +4969,10 @@ if M_GUI_UPDATE then
             ok, err = pcall(ext.cut_gui)
             if not ok then say("cutscene error: %s", tostring(err)) end
         end
+        if ext.keys_gui then
+            ok, err = pcall(ext.keys_gui)
+            if not ok then say("key item error: %s", tostring(err)) end
+        end
     end, nil)
 end
 
@@ -6681,6 +6687,60 @@ fresh.dedupe_keys = function()
         else
             base[name] = #list
         end
+    end
+    for name in pairs(base) do
+        if cur[name] == nil then base[name] = 0 end
+    end
+end
+
+-- Key items the story hands out go to every player. A scene gives one only to the game that played it
+-- (the hotel in the prologue: Grace's photo and a key went to the guest who made the discoveries, the
+-- host and the other guest never got them, 3-player stand). A key item that shows up in our hands with
+-- no pickup (5 s) or item box use (10 s) just before is the story's: its name goes to everyone in the
+-- chapter, and a game that doesn't hold one gets it once (MSG.KEY_GIVE; inside the GUI update).
+fresh.share = { base = nil, chapter = "", got = {}, want = {}, next = 0 }
+ext.keys_ctrl = function(from, data)
+    local _, chapter, name = string.unpack("<Bs1s1", data)
+    if chapter ~= me.chapter or not world_shared() then return end
+    fresh.share.want[name] = from
+end
+ext.keys_gui = function()
+    local sh = fresh.share
+    local t = now()
+    if t < sh.next then return end
+    sh.next = t + 1
+    if me.go == nil or not world_shared() then return end
+    if sh.chapter ~= me.chapter then sh.chapter, sh.base, sh.want = me.chapter, nil, {} end
+    local cur = key_panels()
+    local base = sh.base
+    if base == nil then
+        base = {}
+        for name, list in pairs(cur) do base[name] = #list end
+        sh.base = base
+        return
+    end
+    -- what a partner's story gave: ours too, once (a key we already hold or had is left alone)
+    for name, from in pairs(sh.want) do
+        sh.want[name] = nil
+        if cur[name] == nil and not sh.got[name] then
+            local ok_i, inv = pcall(function()
+                return me.go:call("getComponent(System.Type)", sdk.typeof("app.PlayerEquipment")):get_field("_Inventory")
+            end)
+            if ok_i and inv and box.add_entry(inv, name .. "|1|0|@0,0") then
+                sh.got[name], sh.added_t, base[name] = true, t, 1
+                local p = peers[from]
+                say("%s's story gave you %s too", p and p.name or "your partner", name)
+            end
+        end
+    end
+    local quiet = t - (world.picked_t or -100) > 5 and t - (box.used_t or -100) > 10 and t - (sh.added_t or -100) > 3
+    for name, list in pairs(cur) do
+        if #list > (base[name] or 0) and quiet and not sh.got[name] then
+            sh.got[name] = true
+            send_ctrl(string.pack("<Bs1s1", MSG.KEY_GIVE, me.chapter, name))
+            sh.sent = (sh.sent or 0) + 1
+        end
+        base[name] = #list
     end
     for name in pairs(base) do
         if cur[name] == nil then base[name] = 0 end

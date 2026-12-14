@@ -1309,3 +1309,19 @@ From the logs of two real sessions (2026-10-18 v0.11.0 and 2026-10-20 v0.12.6; t
     300/300 numbered reliable messages in order each way and guest -> guest through the host, a 300 KB message intact.
   - Checks: `luacheck` ok, `globals_check` ok, `test_owner_decision` 34/34. In-game test of the direct mode on the
     two-game stand: not done yet.
+
+## v0.17.2 (2026-12-14) — Story key items shared to every player in the chapter (`PROTO 22`, net `0.4.0`)
+
+- **Key items from the story went only to the player who played the scene (3-player tester report, stand).**
+  In the prologue hotel, Grace's photo (`it60_00_083`) and a key (`it60_00_089`) went to Guest2, who made the
+  discoveries; the host and Guest1 never got them (the story steps came over, the items didn't). Fix
+  (`ext.keys_gui`, inside the GUI update, once a second; `MSG.KEY_GIVE = 49`): a key item that shows up in our
+  hands with no pickup (5 s) or item box use (10 s) just before is the story's; its name goes to everyone in the
+  chapter, and a game that doesn't hold one gets it once ("<name>'s story gave you ..."). Older versions ignore
+  the message (no `PROTO` change).
+  - 3-player stand (third game `E:\RE9coop_stand\game3`, hard links like game2; direct connection on
+    127.0.0.1:27450; guests' old kits put aside): new game, all discoveries by Guest2 -> host and Guest1 got
+    083 and 089 within a second, one each, no doubles.
+- **The photos on the bed with three players (same 3-player stand, discoveries by different players, then by
+  Guest2):** the flashback started; main flow 1200 in all three games; the crossing guard kept Guest2's step 5
+  times. The v0.17.1 fix holds with three.
